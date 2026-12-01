@@ -23,7 +23,7 @@ test('wake after 10:00 and 14:00 catches up, but lunch/evening never starts reco
  for(const s of ['12:00:00','12:09:00','13:49:59','18:00:00','23:00:00'])assert.deepEqual(runnableEvents(settings,{}, {},time(s)),[]);
  assert.equal(startDeadline({kind:'morning',date:'2026-11-16'}),time('12:00:00').getTime());
 });
-test('end reminders remain 12:10 and 18:10',()=>{assert.equal(runnableEvents(settings,{}, {},time('12:10:00'))[0].kind,'noon');assert.equal(runnableEvents(settings,{}, {},time('18:10:00'))[0].kind,'evening');});
+test('end reminders remain 12:15 and 18:20',()=>{assert.equal(runnableEvents(settings,{}, {},time('12:15:00'))[0].kind,'noon');assert.equal(runnableEvents(settings,{}, {},time('18:20:00'))[0].kind,'evening');});
 test('preflight failures retry; success completes the preflight',()=>{const id='2026-11-16:preflight:morning';assert.deepEqual(preflightEvents(settings,{[id]:1},time('09:51:00')),[]);assert.deepEqual(preflightEvents(settings,{},time('09:50:20'),{[id]:time('09:50:00').getTime()}),[]);assert.equal(preflightEvents(settings,{},time('09:51:00'),{[id]:time('09:50:00').getTime()}).length,1);});
 test('recording takes priority over naming while a class start remains unconfirmed',()=>{
  assert.equal(recordingHasPriority(settings,{},time('09:49:59')),false);

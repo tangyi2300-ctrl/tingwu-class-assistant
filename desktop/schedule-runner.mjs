@@ -28,7 +28,7 @@ export async function runScheduleCycle({state,now=()=>new Date(),save,start,pref
  // Losing confirmation never clears completion: a manual stop must stay stopped.
  if(verifyRecording)for(const e of sessions(state.settings,now())){
   const run=state.sessionRuns[e.id],time=now().getTime();
-  if(!state.completed[e.id]||!run||run.manuallyEndedAt||time<e.plannedAt||time>=e.deadline||time-(run.lastHealthAttemptAt||run.health?.checkedAt||0)<30000)continue;
+  if(!state.completed[e.id]||!run||run.manuallyEndedAt||run.automaticallyEndedAt||time<e.plannedAt||time>=e.deadline||time-(run.lastHealthAttemptAt||run.health?.checkedAt||0)<30000)continue;
   if(cancelled())return;
   const previous=run.health;
   run.lastHealthAttemptAt=time;await save();

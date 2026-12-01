@@ -6,6 +6,8 @@ import {createLocalUploads} from './local-uploads.mjs';
 import {createClassroom} from './classroom.mjs';
 import {createNoteSync} from './note-sync.mjs';
 import {showEndReminder} from './end-reminder.mjs';
+import {runAutomaticStopCycle,AUTO_STOP_TIMES} from './automatic-stop.mjs';
+import {finishLocalRecording} from './finish-recording.mjs';
 import {createRecordingDeletion} from './recording-deletion.mjs';
 import {spawn} from 'node:child_process';
 import {DEFAULT_NAMING,reconcileSavedRecordings,prepareTitle,canAutoApply,applyTitle,validateCandidate,savedURL} from './naming.mjs';
@@ -83,15 +85,28 @@ async function startRecording(attemptId=null,deadline=Infinity){
  finally{busy=false;}
 }
 async function verifyScheduledRecording(){return recorder.health();}
+async function finishRecording(id,automatic=false){
+ return finishLocalRecording({id,automatic,recorder,state,save,uploads,log});
+}
 async function reminder(){
  await showEndReminder({onError:error=>log('下课提醒窗口发生错误：'+error.message,'warning').catch(()=>{})});
  await log('已请求显示下课提醒窗口，请手动结束录音');
  return {message:'已请求显示下课提醒，请在听课搭子手动结束并上传'};
 }
-let ticking=false;
+let ticking=false,autoStopBusy=false;
+async function automaticStopTick(){
+ if(autoStopBusy)return {blockStarts:true};
+ autoStopBusy=true;
+ try{return await runAutomaticStopCycle({state,recorder,stop:id=>finishRecording(id,true),save,log});}
+ catch(error){console.error('自动结束检查失败：'+error.message);return {blockStarts:true};}
+ finally{autoStopBusy=false;}
+}
 async function tick(){
  runtime.lastTickAt=Date.now();syncAwake();
- if(preview || ticking || busy || namingBusy)return;
+ if(preview)return;
+ // Browser work and offline uploads must not delay the microphone cutoff.
+ const end=await automaticStopTick();
+ if(end.blockStarts || ticking || busy || namingBusy)return;
  ticking=true;
  try{
   await runScheduleCycle({state,save,start:startRecording,remind:reminder,log,
@@ -139,7 +154,7 @@ const server=http.createServer(async(req,res)=>{
  try{
   if(req.headers.host!==`${HOST}:${PORT}`)return respond(res,403,{error:'invalid host'});
   const url=new URL(req.url,origin);
-  if(req.method==='GET' && url.pathname==='/api/status')return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),version:'0.16.3',local:{...await recorder.status(),uploads:await uploads.status()},runtime:{...runtime,busy,ticking,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
+  if(req.method==='GET' && url.pathname==='/api/status')return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,version:'0.17.0',local:{...await recorder.status(),uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
   if(req.method==='GET' && /^\/api\/local-audio\/[a-zA-Z0-9-]{1,80}$/.test(url.pathname)){
    if(url.searchParams.get('token')!==token)return respond(res,403,{error:'下载权限无效，请刷新页面'});
    const id=url.pathname.split('/').at(-1),record=(await recorder.records()).find(r=>r.id===id&&['saved','interrupted'].includes(r.status));
@@ -172,10 +187,7 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/classroom-sync'){await classroom.notes(body.id);return respond(res,200,{ok:true,result:await noteSync.retry(body.id,{merge:body.merge===true})});}
    // Stopping is always available, even while naming/upload/schedule checks run.
    if(url.pathname==='/api/local-stop'){
-    await recorder.stop(body.id);
-    for(const run of Object.values(state.sessionRuns||{}))if(run.recordId===body.id){run.manuallyEndedAt=Date.now();run.health={status:'ended',message:'已由你手动结束并保存',checkedAt:Date.now()};}
-    await save();await uploads.discover();uploads.tick().catch(e=>log(e.message,'warning'));
-    return respond(res,200,{ok:true,result:{message:'录音已临时保存，正在上传听悟；确认成功后自动清理本机音频'}});
+    return respond(res,200,{ok:true,result:await finishRecording(body.id)});
    }
    if(url.pathname==='/api/local-permission')return respond(res,200,{ok:true,result:await recorder.permission()});
    if(url.pathname==='/api/local-retry')return respond(res,200,{ok:true,result:await uploads.retry(body.id)});

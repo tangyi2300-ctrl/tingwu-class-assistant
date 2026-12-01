@@ -68,7 +68,7 @@ test('recording failure at class start triggers a prominent warning once',async(
  assert.equal(h.notices.filter(n=>n.u).length,1);assert.equal(h.state.sessionRuns['2026-11-16:morning'].status,'retrying');
 });
 test('manual end after confirmed start is not followed by another start; reminders stay separate',async()=>{
- const h=harness();await h.cycle();h.advance('11:50:00');await h.cycle();h.advance('12:10:00');await h.cycle();await h.cycle();
+ const h=harness();await h.cycle();h.advance('11:50:00');await h.cycle();h.advance('12:15:00');await h.cycle();await h.cycle();
  assert.equal(h.starts,1);assert.equal(h.reminders,1);
 });
 test('pause while an attempt is running cancels completion and later attempts',async()=>{

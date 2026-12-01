@@ -28,7 +28,7 @@ const classroomUI=createClassroomUI({api});
 const deletionUI=createDeletionUI({api,onDeleted:async result=>{toast(result.message);if(location.hash===('#recording/'+result.transId)||location.hash===('#classroom/'+result.localId))location.hash='library';await refresh();}});
 function render(fields=false){
  if(!state)return;
- $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.9'}`;
+ $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.17.0'}`;
  if(fields)for(const k of ['morning','noon','afternoon','evening'])$('#'+k).value=state.settings[k];
  const on=state.settings.enabled;
  $('#status-title').textContent=on?'自动课表已启用':'自动课表已暂停';$('#toggle').textContent=on?'暂停课表':'启用课表';$('#status-dot').classList.toggle('on',on);
@@ -44,7 +44,7 @@ function render(fields=false){
  const healthIssue=confirmed.find(s=>s.health&&!['recording','ended'].includes(s.health.status)&&Date.now()-s.health.checkedAt<300000);
  const recent=[...confirmed].sort((a,b)=>(b.health?.checkedAt||b.confirmedAt||0)-(a.health?.checkedAt||a.confirmedAt||0))[0];
  const checkedTime=recent?.health?.checkedAt?new Date(recent.health.checkedAt).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit'}):'';
- const sourceLabel=['automatic','local'].includes(recent?.source)?'已自动开启':recent?.source==='existing'?'已有录音，本次未自动点击开始':'已确认开始，启动来源未记录';
+ const sourceLabel=recent?.automaticallyEndedAt?'已自动结束':recent?.manuallyEndedAt?'已手动结束':['automatic','local'].includes(recent?.source)?'已自动开启':recent?.source==='existing'?'已有录音，本次未自动点击开始':'已确认开始，启动来源未记录';
  $('#run-health').textContent=!on?'':healthIssue?`${LABELS[healthIssue.kind]}：${healthIssue.health.message}；请查看录音状态。`:blocked?'自动启动需要检查，请在「课表与设置 → 连接与权限」查看。':pending?`${LABELS[pending.kind]}：${pending.status==='missed'?'本节课未确认录音':pending.status==='starting'?'正在启动并核对计时':'尚未确认录音，正在重试'}${pending.error?' · '+pending.error:''}`:recent?`${LABELS[recent.kind]}${sourceLabel}${checkedTime?' · 最近核对 '+checkedTime:''}`:'';
  $('#run-health').classList.toggle('warning',!!pending||!!blocked||!!healthIssue);
  $('#run-health').classList.toggle('session-evidence',!!recent);
@@ -68,7 +68,7 @@ function renderLocalRecorder(){
  const recording=local.recording,ready=local.permission==='authorized'&&!local.stale;
  $('#local-title').textContent=recording?'正在录音 · 临时缓存中':!ready?'需要准备麦克风':'本地录音已就绪';
  $('#local-recorder').classList.toggle('is-recording',recording);
- $('#local-description').textContent=local.error|| (recording?'下课点击「结束并上传」。录音结束后上传听悟，核验成功后清理临时音频。':ready?'按课表自动开始，也可以现在开始。确认已存入听悟后，自动清理本机音频。':'点击授权麦克风，在系统提示中选择允许。');
+ $('#local-description').textContent=local.error|| (recording?(state.settings.enabled?'可随时点击「结束并上传」提前结束。工作日最晚 12:40 / 19:00 自动结束并上传听悟，核验成功后清理临时音频。':'课表已暂停，请点击「结束并上传」手动结束。上传听悟并核验成功后，自动清理临时音频。'):ready?'启用课表后自动开始，也可以现在开始。课表启用时，工作日最晚 12:40 / 19:00 自动结束并上传，可提前手动结束。':'点击授权麦克风，在系统提示中选择允许。');
  $('#local-permission').hidden=local.permission==='authorized';
  $('#local-start').hidden=recording;$('#local-start').disabled=!ready||state.busy;
  $('#local-stop').hidden=!recording;
@@ -98,7 +98,8 @@ function renderTodaySchedule(){
   if(!weekend&&state.settings.enabled&&run){
    if(run.status==='confirmed'){
     text=['automatic','local'].includes(run.source)?'已自动开启':run.source==='existing'?'检测到已有录音':'已确认开始';tone='confirmed';
-    if(run.health?.status==='ended')text='已手动结束';
+    if(run.automaticallyEndedAt)text='已自动结束';
+    else if(run.manuallyEndedAt||run.health?.status==='ended')text='已手动结束';
     if(run.health&&!['recording','ended'].includes(run.health.status)&&Date.now()-run.health.checkedAt<300000){text='状态需检查';tone='warning';}
    }else if(['starting','pending','retrying','missed'].includes(run.status)){text={starting:'正在启动',pending:'等待确认',retrying:'正在重试',missed:'未确认开始'}[run.status];tone='warning';}
   }
@@ -110,22 +111,35 @@ const recordingDateFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shangh
 function recordingView(record){
  const rawTitle=String(record.title||'未命名录音');
  const match=rawTitle.match(/^(\d{4}-\d{2}-\d{2})｜([0-2]\d:[0-5]\d)｜(.+)$/s);
- let date=Number.isFinite(record.recordedAt)?new Date(record.recordedAt):null,title=rawTitle;
+ let date=Number.isFinite(record.recordedAt)?new Date(record.recordedAt):null,title=rawTitle,timeKnown=true,period=null,segment=null;
  if(match){const parsed=new Date(`${match[1]}T${match[2]}:00+08:00`);if(Number.isFinite(parsed.getTime())){
   const p=Object.fromEntries(recordingDateFormat.formatToParts(parsed).map(v=>[v.type,v.value]));
   if(`${p.year}-${p.month}-${p.day}`===match[1]){date=parsed;title=match[3];}
  }}
+ // Split uploads keep the original lesson date in their title, while Tingwu's
+ // showTime is the upload time. Do not present that upload clock as recorded audio.
+ if(!match){
+  const split=rawTitle.match(/^(\d{4}-\d{2}-\d{2})\s+(上午|下午|晚上)录音（([1-9]\d*)\/([1-9]\d*)·[^（）\r\n]+）$/);
+  if(split&&Number.isSafeInteger(Number(split[3]))&&Number.isSafeInteger(Number(split[4]))&&Number(split[3])<=Number(split[4])){
+   const parsed=new Date(`${split[1]}T12:00:00+08:00`);
+   if(Number.isFinite(parsed.getTime())){
+    const p=Object.fromEntries(recordingDateFormat.formatToParts(parsed).map(v=>[v.type,v.value]));
+    if(`${p.year}-${p.month}-${p.day}`===split[1]){date=parsed;timeKnown=false;period=split[2];segment=Number(split[3]);}
+   }
+  }
+ }
  const parts=date&&Number.isFinite(date.getTime())?Object.fromEntries(recordingDateFormat.formatToParts(date).map(v=>[v.type,v.value])):null;
  const seconds=Number.isFinite(record.duration)&&record.duration>=0?Math.floor(record.duration):null;
  const duration=seconds===null?'时长待更新':seconds>=3600?`${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds%3600/60)} 分`:seconds>=60?`${Math.floor(seconds/60)} 分 ${seconds%60} 秒`:`${seconds} 秒`;
  let url=null;try{const u=new URL(record.url);if(u.origin==='https://tingwu.aliyun.com'&&/^\/doc\/transcripts\/[\w-]+\/?$/.test(u.pathname))url=u.origin+u.pathname;}catch{}
- return {...record,title,rawTitle,parts,duration,url,sortTime:date?.getTime()||0,searchText:[rawTitle,parts&&`${parts.year}-${parts.month}-${parts.day}`,parts&&`${Number(parts.month)}月${Number(parts.day)}日`,parts&&`${parts.hour}:${parts.minute}`].filter(Boolean).join(' ').toLocaleLowerCase()};
+ const periodOrder={上午:0,下午:1,晚上:2};
+ return {...record,title,rawTitle,parts,duration,url,timeKnown,period,segment,sortTime:date?.getTime()?date.getTime()+(timeKnown?0:periodOrder[period]*1000):0,searchText:[rawTitle,parts&&`${parts.year}-${parts.month}-${parts.day}`,parts&&`${Number(parts.month)}月${Number(parts.day)}日`,timeKnown&&parts&&`${parts.hour}:${parts.minute}`].filter(Boolean).join(' ').toLocaleLowerCase()};
 }
 function element(tag,className,text){const e=document.createElement(tag);if(className)e.className=className;if(text!==undefined)e.textContent=text;return e;}
 function renderLibrary(){
  if(!state)return;
  const library=state.library||{records:[],updatedAt:null};
- const records=(library.records||[]).map(recordingView).sort((a,b)=>b.sortTime-a.sortTime||String(a.transId).localeCompare(String(b.transId)));
+ const records=(library.records||[]).map(recordingView).sort((a,b)=>b.sortTime-a.sortTime||(b.segment||0)-(a.segment||0)||String(a.transId).localeCompare(String(b.transId)));
  const query=$('#recording-search').value.trim().toLocaleLowerCase();
  const visible=records.filter(r=>!query||query.split(/\s+/).every(term=>r.searchText.includes(term)));
  const syncing=libraryRequest||state.runtime?.libraryBusy;
@@ -155,7 +169,7 @@ function renderLibrary(){
   }
   const row=element('article','recording-row');row.dataset.recordingId=record.transId;
   const stamp=element('div','recording-date');
-  stamp.append(element('span','recording-period',record.parts?(Number(record.parts.hour)<12?'上午':Number(record.parts.hour)<18?'下午':'晚上'):'时间待确认'),element('span','recording-time',record.parts?`${record.parts.hour}:${record.parts.minute}`:'—'));
+  stamp.append(element('span','recording-period',record.period||(record.parts?(Number(record.parts.hour)<12?'上午':Number(record.parts.hour)<18?'下午':'晚上'):'时间待确认')),element('span','recording-time',record.timeKnown?(record.parts?`${record.parts.hour}:${record.parts.minute}`:'—'):`第${record.segment}段`));
   const content=element('div','recording-content'),meta=element('div','recording-meta');
   meta.append(element('span','recording-duration',record.duration));
   const job=jobs.get(record.url);if(job&&['waiting','draft','applying'].includes(job.status))meta.append(element('span','recording-state','标题整理中'));
@@ -427,7 +441,7 @@ function openDetail(record){
  if(!$('#library-page').hidden)libraryScroll=window.scrollY;
  detailGeneration++;clearTimeout(detailTimer);detailSelected=record.transId;detailData=null;detailRenderKey='';detailView='map';mindmapState.collapsed.clear();mindmapState.root=null;closeMapInspector();
  showPage('detail');const r=recordingView(record);$('#detail-title').textContent=r.title;$('#detail-title').focus({preventScroll:true});
- $('#detail-meta').textContent=[r.parts&&`${r.parts.year} 年 ${Number(r.parts.month)} 月 ${Number(r.parts.day)} 日 · ${r.parts.hour}:${r.parts.minute}`,r.duration].filter(Boolean).join('　/　');
+ $('#detail-meta').textContent=[r.parts&&`${r.parts.year} 年 ${Number(r.parts.month)} 月 ${Number(r.parts.day)} 日 · ${r.timeKnown?`${r.parts.hour}:${r.parts.minute}`:`${r.period} · 第${r.segment}段`}`,r.duration].filter(Boolean).join('　/　');
  const original=$('#detail-original');original.hidden=!r.url;if(r.url)original.href=r.url;else original.removeAttribute('href');
  $('#detail-classroom').hidden=true;$('#detail-health').textContent='正在读取整条录音和听悟笔记…';$('#detail-health').classList.remove('warning');$('#detail-warnings').hidden=true;$('#detail-content').hidden=true;$('#detail-empty').hidden=false;$('#detail-empty').textContent='正在准备这堂课的内容地图…';$('#detail-refresh').disabled=true;
  loadDetail();
