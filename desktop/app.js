@@ -16,7 +16,7 @@ updateHomeClock();
 setInterval(updateHomeClock,1000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)updateHomeClock();});
 window.addEventListener('pageshow',updateHomeClock);
-let state=null,toastTimer;
+let state=null,toastTimer,sessionActionBusy=false;
 let libraryViewKey='',libraryDeferred=false,libraryRequest=false,libraryAttemptAt=0,libraryRequestError='';
 const LABELS={morning:'上午课前',noon:'中午下课',afternoon:'下午课前',evening:'下午下课'};
 function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,7000);}
@@ -28,7 +28,7 @@ const classroomUI=createClassroomUI({api});
 const deletionUI=createDeletionUI({api,onDeleted:async result=>{toast(result.message);if(location.hash===('#recording/'+result.transId)||location.hash===('#classroom/'+result.localId))location.hash='library';await refresh();}});
 function render(fields=false){
  if(!state)return;
- $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.17.0'}`;
+ $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.18.0'}`;
  if(fields)for(const k of ['morning','noon','afternoon','evening'])$('#'+k).value=state.settings[k];
  const on=state.settings.enabled;
  $('#status-title').textContent=on?'自动课表已启用':'自动课表已暂停';$('#toggle').textContent=on?'暂停课表':'启用课表';$('#status-dot').classList.toggle('on',on);
@@ -38,6 +38,7 @@ function render(fields=false){
  let message='点击「检查听悟上传连接」确认上传准备状态';
  if(c){message=!c.ok?c.error:c.browserClosed?'Chrome 尚未打开':c.noTab?'请先打开通义听悟':c.loginRequired?'听悟需要登录验证，请在 Chrome 完成':c.recordingIssue?'听悟提示：'+c.recordingIssue.message:c.paused?'已有录音已暂停，请在听悟手动恢复':c.ongoing?'已连接录音页面，计时 '+(c.elapsedSeconds??'待确认')+' 秒':c.homeReady?'已连接听悟工作台，自动点击功能可用':'已连接浏览器，等待听悟工作台加载';}
  $('#connection').textContent=message;$('#connection').classList.toggle('warning',!!c&&(!c.ok||c.loginRequired||c.noTab||c.recordingIssue));
+ renderCloudSession();
  const pending=(state.sessions||[]).find(s=>['starting','retrying','pending','missed'].includes(s.status));
  const confirmed=(state.sessions||[]).filter(s=>s.status==='confirmed');
  const blocked=!state.local?.enabled&&state.connection && !state.connection.ok;
@@ -63,6 +64,23 @@ function updateLocalTimer(){
  $('#local-timer').textContent=localTime(elapsed+(local.recording&&delay<6000?Math.max(0,delay/1000):0));
 }
 setInterval(updateLocalTimer,1000);
+function renderCloudSession(){
+ if(!state)return;
+ const session=state.cloudSession||{enabled:false,state:'unconfigured'},stage=session.state||'unconfigured';
+ const titles={unconfigured:'尚未连接后台听悟',starting:'正在连接后台听悟…',ready:'后台听悟已连接',login_open:'等待你完成登录',login_required:'听悟登录需要本人验证',error:'后台听悟暂未连接'};
+ const help={unconfigured:'首次请本人完成一次登录。尚未连接时，继续使用日常 Chrome 的已登录听悟标签页上传。',starting:'正在恢复独立会话，请稍候。连接过程不会切换日常 Chrome 的页面。',ready:'已保存独立后台会话，不用保留日常 Chrome 的听悟标签页。请保持电脑运行并联网。',login_open:'请在专用窗口完成一次登录，成功后自动转入后台。验证码、扫码或身份验证需由本人操作。',login_required:'请点击「重新连接」，由本人在专用窗口完成验证。恢复后会自动继续上传，无需反复点重试。',error:'请点击「重新连接」检查后台会话。未上传的录音仍保留，等待连接恢复。'};
+ $('#cloud-session-status').textContent=titles[stage]||titles.error;$('#cloud-session-status').classList.toggle('warning',['login_required','error'].includes(stage));
+ $('#cloud-session-help').textContent=(help[stage]||help.error)+(stage==='error'&&session.message?' '+session.message:'');
+ const verified=$('#cloud-session-verified');verified.hidden=!session.lastVerifiedAt;if(session.lastVerifiedAt)verified.textContent='最近连接核验：'+new Date(session.lastVerifiedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit'});
+ $('#session-login').textContent=!session.enabled&&stage==='unconfigured'?'连接后台听悟':'重新连接';$('#session-login').disabled=sessionActionBusy||['starting','login_open'].includes(stage);
+ $('#session-login-cancel').hidden=stage!=='login_open';$('#session-login-cancel').disabled=sessionActionBusy;$('#legacy-connection').hidden=session.enabled===true;
+}
+async function sessionAction(action){
+ if(sessionActionBusy)return;sessionActionBusy=true;renderCloudSession();
+ try{const result=await api(action);if(result?.message)toast(result.message);await refresh();}
+ catch(error){toast(error.message);}
+ finally{sessionActionBusy=false;renderCloudSession();}
+}
 function renderLocalRecorder(){
  const local=state.local;$('#local-recorder').hidden=!local?.enabled;if(!local?.enabled)return;
  const recording=local.recording,ready=local.permission==='authorized'&&!local.stale;
@@ -73,17 +91,36 @@ function renderLocalRecorder(){
  $('#local-start').hidden=recording;$('#local-start').disabled=!ready||state.busy;
  $('#local-stop').hidden=!recording;
  updateLocalTimer();
- const jobs=local.uploads?.jobs||[];$('#local-upload-count').textContent=jobs.length?`· ${jobs.filter(j=>j.status!=='uploaded').length} 条待上传`:'';
+ const jobs=local.uploads?.jobs||[],unfinished=jobs.filter(j=>j.status!=='uploaded'),attention=unfinished.filter(j=>j.status==='attention'||j.deletionWarning);
+ const pending=Number.isSafeInteger(local.uploads?.pendingCount)?local.uploads.pendingCount:unfinished.length-attention.length,attentionCount=Number.isSafeInteger(local.uploads?.attentionCount)?local.uploads.attentionCount:attention.length,total=pending+attentionCount;
+ $('#local-upload-count').textContent=total?`· ${pending} 条待自动上传${attentionCount?` · ${attentionCount} 条需处理`:''}`:jobs.length?(unfinished.length?'· 暂无待自动上传':'· 全部已存入听悟'):'';
+ const summary=$('#local-upload-summary');summary.hidden=!total;summary.classList.toggle('needs-attention',!!attentionCount);summary.replaceChildren();
+ if(total){
+  summary.append(element('strong','',pending?`${pending} 条已结束录音待自动上传`:`${attentionCount} 条录音需核对上传状态`),element('p','',`待自动上传 ${pending} 条 · 需要处理 ${attentionCount} 条`));
+  const waiting=unfinished.filter(j=>j.status==='waiting_connection'&&!j.deletionWarning);
+  if(waiting.length){
+   if(state.cloudSession?.enabled){
+    const validation=['login_required','login_open'].includes(state.cloudSession.state);
+    summary.append(element('p','',validation?`${waiting.length} 条正在等待后台听悟登录验证。请在「课表与设置 → 连接与权限」完成本人验证，之后自动继续上传，无需反复点重试。`:`${waiting.length} 条正在等待后台听悟连接恢复。恢复后自动继续上传，无需保留日常 Chrome 的听悟标签页，也无需反复点重试。`));
+   }else{
+   const reasons=[...new Set(waiting.map(j=>({tab:'听悟标签页',login:'听悟登录',permission:'Chrome 脚本权限'}[j.connectionReason]||'听悟连接')))];
+   summary.append(element('p','',`${waiting.length} 条正在等待${reasons.join('、')}恢复。请保留一个已登录的听悟后台标签页；连接恢复后会自动继续上传，无需反复点重试。`));
+   if(waiting.some(j=>j.connectionReason==='permission'))summary.append(element('p','','请在 Chrome「显示 → 开发者」开启「允许 Apple 事件中的 JavaScript」。'));
+   }
+  }else if(pending)summary.append(element('p','','已进入自动上传队列；网络恢复后会自动继续，无需反复点重试。'));
+  if(attentionCount)summary.append(element('p','',attention.some(j=>j.needsSplit)?'有超长录音，请核对是否已分段存入听悟；工具已暂停重复上传整条，原始临时音频继续保留。':'有录音需要核对上传结果，暂不重复创建记录；请展开下方记录查看，本机临时音频继续保留。'));
+ }
  const list=$('#local-upload-list');list.replaceChildren();
  if(!jobs.length){list.append(element('p','hint','结束录音后，这里会显示上传结果和临时音频清理状态。'));return;}
  for(const job of jobs){
   const row=element('article','local-upload-row'),info=element('div');
   info.append(element('strong','',new Date(job.startedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit'})+' · '+localTime(job.durationSeconds)));
-  const labels={waiting:'等待上传',uploading:`正在上传 ${Math.round((job.progress||0)*100)}%`,uploaded:job.audioRemovedAt?'已存听悟 · 本机音频已清理':'已上传听悟 · 正在核对并清理临时音频',retrying:'上传暂未完成 · 将自动重试',attention:'需要检查 · 本地音频保留'};
-  info.append(element('p','hint',(job.interrupted?'录音曾中断，请核对完整性。 ':'')+(job.deletionWarning||job.error||job.audioCleanupError||labels[job.status]||'等待上传')));
+  const labels={waiting:'等待自动上传',waiting_connection:'等待听悟连接 · 恢复后自动继续',uploading:`正在上传 ${Math.round((job.progress||0)*100)}%`,uploaded:job.audioRemovedAt?'已存听悟 · 本机音频已清理':'已上传听悟 · 正在核对并清理临时音频',retrying:'上传暂未完成 · 将自动重试',attention:job.needsSplit?'需要分段处理 · 本机音频保留':'需要检查 · 本地音频保留'};
+  const description=job.status==='waiting_connection'?(state.cloudSession?.enabled?'等待后台听悟连接或本人登录验证 · 恢复后自动继续':`${labels[job.status]}${job.error?'。'+job.error:''}`):job.deletionWarning||job.error||job.audioCleanupError||labels[job.status]||'等待自动上传';
+  info.append(element('p','hint',(job.interrupted?'录音曾中断，请核对完整性。 ':'')+description));
   const actions=element('div','local-file-actions'),download=element('a','text-button','下载音频');download.href=`/api/local-audio/${encodeURIComponent(job.id)}?token=${encodeURIComponent(token)}`;download.download='';download.referrerPolicy='no-referrer';if(!job.audioRemovedAt)actions.append(download);const notes=element('a','text-button','文字与笔记');notes.href='#classroom/'+encodeURIComponent(job.id);if(!job.deletionWarning)actions.prepend(notes);
   if(job.url){const link=element('a','text-button','在听悟查看 ↗');link.href=job.url;link.target='_blank';link.rel='noopener noreferrer';actions.append(link);}
-  if(!job.deletionWarning&&['retrying','attention'].includes(job.status)){const retry=element('button','secondary','重试上传');retry.onclick=async()=>{retry.disabled=true;try{toast((await api('local-retry',{id:job.id})).message);await refresh();}catch(e){toast(e.message);}finally{retry.disabled=false;}};actions.append(retry);}
+  if(!job.deletionWarning&&!job.needsSplit&&job.failureCode!=='UPLOAD_CREATE_UNCONFIRMED'&&['retrying','attention','waiting_connection'].includes(job.status)){const retry=element('button','secondary',job.status==='waiting_connection'?'立即检查':'重试上传');retry.onclick=async()=>{retry.disabled=true;try{toast((await api('local-retry',{id:job.id})).message);await refresh();}catch(e){toast(e.message);}finally{retry.disabled=false;}};actions.append(retry);}
   const deletion=deletionUI.button({localId:job.id},info.querySelector('strong').textContent);deletion.disabled=job.status==='uploading';actions.append(deletion);
   row.append(info,actions);list.append(row);
  }
@@ -474,6 +511,8 @@ on('#local-start',async()=>{toast((await api('start')).message);await refresh();
 on('#local-stop',async()=>{const id=state.local?.active?.id;if(id)toast((await api('local-stop',{id})).message);});
 on('#local-permission',async()=>{toast((await api('local-permission')).message);});
 on('#test-reminder',async()=>{const r=await api('remind');toast(r.message);});
+$('#session-login').addEventListener('click',()=>sessionAction('session-login'));
+$('#session-login-cancel').addEventListener('click',()=>sessionAction('session-login-cancel'));
 $('#classroom-tab').addEventListener('click',()=>{if(location.hash==='#classroom')routeView();else location.hash='classroom';});
 $('#library-tab').addEventListener('click',()=>{location.hash='library';});
 $('#settings-tab').addEventListener('click',()=>{location.hash='settings';});

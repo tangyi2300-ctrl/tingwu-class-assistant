@@ -17,5 +17,5 @@ export async function finishLocalRecording({id,automatic=false,recorder,state,sa
  try{await uploads.discover();}
  catch(error){await log('录音已结束，上传队列将重试：'+error.message,'warning');}
  uploads.tick().catch(error=>log(error.message,'warning').catch(()=>{}));
- return {message:'录音已临时保存，正在上传听悟；确认成功后自动清理本机音频'};
+ return {message:'录音已结束，已进入自动上传听悟队列；云端确认成功后自动清理临时音频'};
 }

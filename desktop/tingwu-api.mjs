@@ -5,6 +5,22 @@ import {savedURL} from './naming.mjs';
 const routes={getTransList:'/api/trans/request?getTransList',getTransResult:'/api/trans/getTransResult',getTransDocEdit:'/api/doc/getTransDocEdit',saveTransDocEdit:'/api/doc/request?saveTransDocEdit',getTransTag:'/api/tag/request?getTransTag',getAllLabInfo:'/api/lab/getAllLabInfo',syncTransTag:'/api/tag/request?syncTransTag',generatePutLink:'/api/trans/request?generatePutLink',syncPutLink:'/api/trans/request?syncPutLink'};
 routes.delTrans='/api/trans/request?delTrans';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let backgroundSession=null;
+export function setBackgroundSession(session){
+ if(session!==null&&typeof session?.call!=='function')throw Error('后台听悟会话不可用');
+ backgroundSession=session;
+}
+function connectionError(message,reason,extra={}){
+ const code={tab:'TINGWU_NO_TAB',login:'TINGWU_NOT_LOGGED_IN',permission:'TINGWU_SCRIPT_DISABLED'}[reason];
+ return Object.assign(Error(message),{code,connectionReason:reason,...extra});
+}
+function beforeScriptError(error){
+ if(/请开启 Chrome.*JavaScript|JavaScript.*(?:关闭|disabled|turned off)|(?:Apple 事件|Apple events).*(?:不允许|拒绝|denied)|not authorized|-1743/i.test(error.message))return connectionError(error.message,'permission',{notDispatched:true});
+ if(/尚未运行|窗口已关闭|标签页已关闭|原标签页已离开听悟/.test(error.message))return connectionError('请保留一个已登录的听悟标签页，连接恢复后会自动上传','tab',{notDispatched:true});
+ // A timeout while executing JavaScript is ambiguous: the fetch may already
+ // have reached Tingwu. Never classify it as an unsent request.
+ return error;
+}
 export function validateRequest(body){
  if(!routes[body.action])throw Error('不支持的听悟操作');
  if(!['getTransList','generatePutLink','delTrans'].includes(body.action) && !/^[\w-]{1,80}$/.test(body.transId||''))throw Error('无效录音编号');
@@ -21,33 +37,60 @@ export function validateRequest(body){
  }
  return routes[body.action];
 }
-// Requests run inside the existing signed-in tab. No cookies leave Chrome, and
-// the browser stays on its current page with its current keyboard focus.
-export async function requestTingwu(body){
+// Requests use either the verified private background profile or the legacy
+// signed-in tab. Login secrets stay inside their browser profile.
+export async function requestTingwu(body,options={}){
+ const {pause=sleep,now=Date.now}=options;
+ // Freeze the transport for this request. Enabling a newly verified session
+ // must not move a partially dispatched request to a different browser.
+ const session=!options.call&&backgroundSession?.enabled?backgroundSession:null;
+ const call=options.call||(session?session.call.bind(session):chromeCall);
+ function loginRejected(error){
+  if(session)try{Promise.resolve(session.markLoginRequired?.()).catch(()=>{});}catch{}
+  return error;
+ }
  // Completed long recordings can take over 15 seconds to return their transcript.
  // Extend only this read; writes keep the short timeout and existing recovery rules.
  const requestTimeout=body.action==='getTransResult'?45000:15000;
- const route=validateRequest(body),tabs=await chromeCall('tabs'),tab=tabs[0];
- if(!tab)throw Error('请保留一个已登录的听悟标签页，后台命名会自动恢复');
- if(body.action==='saveTransDocEdit')for(const t of tabs.filter(t=>new URL(t.url).pathname==='/doc/transcripts/'+body.transId)){
-  const editing=await chromeCall('script',{...t,script:"Boolean(document.activeElement&&(document.activeElement.isContentEditable||/^(TEXTAREA|INPUT|IFRAME)$/.test(document.activeElement.tagName)))"});
-  if(editing===true||editing==='true')throw Error('这条听悟笔记正在编辑，已保留本机内容，稍后自动同步');
+ const route=validateRequest(body);let tabs;
+ try{tabs=await call('tabs');}
+ catch(error){throw Object.assign(beforeScriptError(error),{notDispatched:true});}
+ const tab=tabs[0];
+ if(!tab)throw connectionError('请保留一个已登录的听悟标签页，连接恢复后会自动上传','tab',{notDispatched:true});
+ if(body.action==='saveTransDocEdit'){
+  const interactiveTabs=session?await chromeCall('tabs').catch(()=>[]):tabs;
+  for(const t of interactiveTabs.filter(t=>new URL(t.url).pathname==='/doc/transcripts/'+body.transId)){
+   const editing=await (session?chromeCall:call)('script',{...t,script:"Boolean(document.activeElement&&(document.activeElement.isContentEditable||/^(TEXTAREA|INPUT|IFRAME)$/.test(document.activeElement.tagName)))"});
+   if(editing===true||editing==='true')throw Error('这条听悟笔记正在编辑，已保留本机内容，稍后自动同步');
+  }
  }
  const key=randomUUID();
  const script=`(()=>{const tasks=window.__tingwuNamingRequests??=(Object.create(null));const key=${JSON.stringify(key)};tasks[key]={pending:true};const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),${requestTimeout});fetch(${JSON.stringify(route)},{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:${JSON.stringify(JSON.stringify(body))},signal:controller.signal}).then(async r=>{if(!r.ok)throw Error('听悟请求失败 HTTP '+r.status);return r.json();}).then(data=>tasks[key]={data}).catch(e=>tasks[key]={error:e.message}).finally(()=>clearTimeout(timer));return 'started';})()`;
- await chromeCall('script',{...tab,script});
- const deadline=Date.now()+requestTimeout+5000;
+ try{await call('script',{...tab,script});}catch(error){throw beforeScriptError(error);}
+ const deadline=now()+requestTimeout+5000;
  try{
-  while(Date.now()<deadline){
-   const raw=await chromeCall('script',{...tab,script:`JSON.stringify(window.__tingwuNamingRequests?.[${JSON.stringify(key)}]||{error:'听悟页面已重新加载，请稍后重试'})`});
+  while(now()<deadline){
+   let raw;
+   try{raw=await call('script',{...tab,script:`JSON.stringify(window.__tingwuNamingRequests?.[${JSON.stringify(key)}]||{error:'听悟页面已重新加载，请稍后重试'})`});}
+   catch(error){
+    // The fetch was issued by the previous script. A pre-execution error for
+    // this polling script does not prove that the earlier cloud write was unsent.
+    if(error.code==='TINGWU_NOT_LOGGED_IN')loginRejected(error);
+    throw Object.assign(Error('听悟请求已发出，但结果未确认；请先核对记录，避免重复提交'),{code:error.code||'TINGWU_REQUEST_UNCONFIRMED',connectionReason:error.connectionReason,resultUnconfirmed:true});
+   }
    const result=JSON.parse(raw);
-   if(result.pending){await sleep(200);continue;}
-   if(result.error)throw Error(result.error);
-   if(String(result.data?.code)!=='0' || result.data?.success===false)throw Error('听悟：'+(result.data?.message||'未确认操作成功'));
+   if(result.pending){await pause(200);continue;}
+   if(result.error){if(/HTTP 401\b/.test(result.error))throw loginRejected(connectionError('听悟登录已失效，重新登录后会自动上传','login',{safeToRetry:true}));throw Error(result.error);}
+   if(String(result.data?.code)!=='0' || result.data?.success===false){
+    const message=String(result.data?.message||'未确认操作成功');
+    if(/not\s+log(?:ged\s+)?in|未登录|登录.*(?:失效|过期)|请.*登录/i.test(message))throw loginRejected(connectionError('听悟登录已失效，重新登录后会自动上传','login',{safeToRetry:true}));
+    throw Error('听悟：'+message);
+   }
+   if(session&&body.action==='getTransList'&&body.pageNo===1&&Array.isArray(result.data.data))try{await session.rememberRecords?.(result.data.data);}catch{}
    return result.data;
   }
   throw Error('听悟请求超时，稍后自动核对');
- }finally{await chromeCall('script',{...tab,script:`delete window.__tingwuNamingRequests?.[${JSON.stringify(key)}];'cleaned'`}).catch(()=>{});}
+ }finally{await call('script',{...tab,script:`delete window.__tingwuNamingRequests?.[${JSON.stringify(key)}];'cleaned'`}).catch(()=>{});}
 }
 export function normalizeRecord(r){
  if(!/^[\w-]{1,80}$/.test(r.transId||''))throw Error('听悟返回的录音编号无效');

@@ -57,7 +57,7 @@ export async function runAutomaticStopCycle({state,recorder,stop,save,log,now=()
   await stop(entry.recordId);
   entry.status='ended';entry.endedAt=now().getTime();delete entry.error;
   await save();
-  await log(`已到 ${entry.time}，录音已自动结束，正在存入听悟`);
+  await log(`已到 ${entry.time}，录音已自动结束并进入上传队列`);
   return {blockStarts:false};
  }catch(error){
   entry.status='retrying';entry.error=error.message;await save();
