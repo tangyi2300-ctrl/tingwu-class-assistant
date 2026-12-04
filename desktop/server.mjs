@@ -169,7 +169,7 @@ const server=http.createServer(async(req,res)=>{
  try{
   if(req.headers.host!==`${HOST}:${PORT}`)return respond(res,403,{error:'invalid host'});
   const url=new URL(req.url,origin);
-  if(req.method==='GET' && url.pathname==='/api/status')return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,version:'0.18.0',cloudSession:await cloudSessionStatus(),local:{...await recorder.status(),uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
+  if(req.method==='GET' && url.pathname==='/api/status')return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,version:'0.19.0',cloudSession:await cloudSessionStatus(),local:{...await recorder.status(),uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
   if(req.method==='GET' && /^\/api\/local-audio\/[a-zA-Z0-9-]{1,80}$/.test(url.pathname)){
    if(url.searchParams.get('token')!==token)return respond(res,403,{error:'下载权限无效，请刷新页面'});
    const id=url.pathname.split('/').at(-1),record=(await recorder.records()).find(r=>r.id===id&&['saved','interrupted'].includes(r.status));
@@ -207,7 +207,7 @@ const server=http.createServer(async(req,res)=>{
      try{await save();}finally{busy=false;}
     }
    }
-   if(['/api/classroom','/api/classroom-notes','/api/classroom-sync','/api/local-retry'].includes(url.pathname)&&(deletions.busy||deletions.suppressed(body.id)))throw Error('这条录音已删除或正在核对删除结果，请返回录音列表');
+   if(['/api/classroom','/api/classroom-notes','/api/classroom-sync','/api/local-retry','/api/local-resolve'].includes(url.pathname)&&(deletions.busy||deletions.suppressed(body.id)))throw Error('这条录音已删除或正在核对删除结果，请返回录音列表');
    if(url.pathname==='/api/classroom'){const result=await classroom.get(body.id);result.noteSync=await noteSync.status(body.id);return respond(res,200,{ok:true,result});}
    if(url.pathname==='/api/classroom-notes'){const result=await classroom.saveNotes(body.id,body);result.noteSync=await noteSync.queue(body.id);return respond(res,200,{ok:true,result});}
    if(url.pathname==='/api/classroom-sync'){await classroom.notes(body.id);return respond(res,200,{ok:true,result:await noteSync.retry(body.id,{merge:body.merge===true})});}
@@ -221,6 +221,7 @@ const server=http.createServer(async(req,res)=>{
     const result=await uploads.retry(body.id);uploads.tick().catch(e=>log(e.message,'warning'));
     return respond(res,200,{ok:true,result});
    }
+   if(url.pathname==='/api/local-resolve')return respond(res,200,{ok:true,result:await uploads.resolve(body.id,{transIds:body.transIds})});
    if(url.pathname==='/api/recording-detail'){
     const record=state.library.records.find(r=>r.transId===body.transId);
     if(!record)return respond(res,404,{error:'录音不在已同步的列表中，请先刷新列表'});

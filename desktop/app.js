@@ -28,7 +28,7 @@ const classroomUI=createClassroomUI({api});
 const deletionUI=createDeletionUI({api,onDeleted:async result=>{toast(result.message);if(location.hash===('#recording/'+result.transId)||location.hash===('#classroom/'+result.localId))location.hash='library';await refresh();}});
 function render(fields=false){
  if(!state)return;
- $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.18.0'}`;
+ $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.19.0'}`;
  if(fields)for(const k of ['morning','noon','afternoon','evening'])$('#'+k).value=state.settings[k];
  const on=state.settings.enabled;
  $('#status-title').textContent=on?'自动课表已启用':'自动课表已暂停';$('#toggle').textContent=on?'暂停课表':'启用课表';$('#status-dot').classList.toggle('on',on);
@@ -81,6 +81,44 @@ async function sessionAction(action){
  catch(error){toast(error.message);}
  finally{sessionActionBusy=false;renderCloudSession();}
 }
+function isSplitUpload(job){
+ return ['splitting','split_uploading','transcribing','completed'].includes(job.status)||Array.isArray(job.splitParts)&&job.splitParts.length>0||Number.isSafeInteger(job.splitCount)&&job.splitCount>0;
+}
+function uploadPercent(progress){return Math.round(Math.max(0,Math.min(1,Number.isFinite(progress)?progress:0))*100);}
+function splitUploadLabel(job){
+ const count=Number.isSafeInteger(job.splitCount)&&job.splitCount>0?job.splitCount:job.splitParts?.length;
+ const suffix=count?` · 共 ${count} 段`:'';
+ const labels={splitting:'正在自动分段'+suffix,split_uploading:`分段上传中 ${uploadPercent(job.progress)}%${suffix}`,transcribing:'等待听悟转写并核验'+suffix,completed:job.audioCleanupError?'已完成转写 · 临时分片清理待重试；原录音保留在 App':'已完成 · 临时分片已清理；原录音保留在 App',waiting_connection:'等待听悟连接 · 恢复后自动继续',retrying:'自动处理暂未完成 · 将自动重试',attention:'需要核对分段状态 · 原录音保留在 App',resolved:'已处理 · 不再提醒'};
+ return labels[job.status]||'等待自动处理'+suffix;
+}
+function splitPartLabel(part){
+ if(part.status==='completed'||['ready','verified','completed'].includes(part.transcriptionStatus))return '已完成转写核验';
+ const labels={splitting:'正在自动分段',split_uploading:`正在上传 ${uploadPercent(part.progress)}%`,uploading:`正在上传 ${uploadPercent(part.progress)}%`,creating:'正在准备上传',notify:'正在确认上传',waiting_connection:'等待听悟连接',retrying:'等待自动重试',attention:'需要核对 · 临时音频保留',failed:'需要核对 · 临时音频保留'};
+ if(labels[part.status])return labels[part.status];
+ if(['transcribing','uploaded','done'].includes(part.status)||['pending','processing','transcribing'].includes(part.transcriptionStatus)&&part.transId)return '已上传 · 等待转写核验';
+ return '等待自动上传';
+}
+function splitRecordingURL(part){
+ try{const url=new URL(part.url);if(url.origin==='https://tingwu.aliyun.com'&&/^\/doc\/transcripts\/[\w-]{1,80}\/?$/.test(url.pathname))return url.origin+url.pathname;}catch{}
+ return /^[\w-]{1,80}$/.test(part.transId||'')?'https://tingwu.aliyun.com/doc/transcripts/'+part.transId:null;
+}
+function splitUploadError(value){
+ if(typeof value!=='string'||!value.trim())return '';
+ // Keep SDK paths and internal task identifiers out of this user-facing list.
+ return /\/(?:Users|var|private|Volumes|tmp|opt|Library|Applications|home)\/|\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/i.test(value)?'自动处理暂未完成，临时音频已保留；请稍后查看状态。':value;
+}
+function renderSplitParts(info,job){
+ const parts=Array.isArray(job.splitParts)?[...job.splitParts]:[];
+ parts.sort((a,b)=>(a.index||0)-(b.index||0));
+ const zeroBased=parts.some(part=>part.index===0);
+ for(const [position,part] of parts.entries()){
+  const index=Number.isSafeInteger(part.index)&&part.index>=0?(zeroBased?part.index+1:part.index||position+1):position+1;
+  const duration=Number.isFinite(part.durationSeconds)?' · '+localTime(part.durationSeconds):'';
+  const line=element('p','hint',`第 ${index} 段${duration} · ${splitPartLabel(part)}`),url=splitRecordingURL(part);
+  if(url){const link=element('a','text-button','在听悟查看 ↗');link.href=url;link.target='_blank';link.rel='noopener noreferrer';line.append(document.createTextNode('　'),link);}
+  info.append(line);
+ }
+}
 function renderLocalRecorder(){
  const local=state.local;$('#local-recorder').hidden=!local?.enabled;if(!local?.enabled)return;
  const recording=local.recording,ready=local.permission==='authorized'&&!local.stale;
@@ -91,13 +129,18 @@ function renderLocalRecorder(){
  $('#local-start').hidden=recording;$('#local-start').disabled=!ready||state.busy;
  $('#local-stop').hidden=!recording;
  updateLocalTimer();
- const jobs=local.uploads?.jobs||[],unfinished=jobs.filter(j=>j.status!=='uploaded'),attention=unfinished.filter(j=>j.status==='attention'||j.deletionWarning);
+ const jobs=local.uploads?.jobs||[],unfinished=jobs.filter(j=>!['uploaded','resolved','completed'].includes(j.status)),attention=unfinished.filter(j=>j.status==='attention'||j.deletionWarning);
+ const processingSplit=unfinished.filter(isSplitUpload),pendingLabel=processingSplit.length?'待自动处理':'待自动上传';
  const pending=Number.isSafeInteger(local.uploads?.pendingCount)?local.uploads.pendingCount:unfinished.length-attention.length,attentionCount=Number.isSafeInteger(local.uploads?.attentionCount)?local.uploads.attentionCount:attention.length,total=pending+attentionCount;
- $('#local-upload-count').textContent=total?`· ${pending} 条待自动上传${attentionCount?` · ${attentionCount} 条需处理`:''}`:jobs.length?(unfinished.length?'· 暂无待自动上传':'· 全部已存入听悟'):'';
+ $('#local-upload-count').textContent=total?`· ${pending} 条${pendingLabel}${attentionCount?` · ${attentionCount} 条需处理`:''}`:jobs.length?(jobs.some(j=>j.status==='resolved')?'· 暂无待处理录音':unfinished.length?'· 暂无待自动上传':'· 全部已存入听悟'):'';
  const summary=$('#local-upload-summary');summary.hidden=!total;summary.classList.toggle('needs-attention',!!attentionCount);summary.replaceChildren();
  if(total){
-  summary.append(element('strong','',pending?`${pending} 条已结束录音待自动上传`:`${attentionCount} 条录音需核对上传状态`),element('p','',`待自动上传 ${pending} 条 · 需要处理 ${attentionCount} 条`));
-  const waiting=unfinished.filter(j=>j.status==='waiting_connection'&&!j.deletionWarning);
+  summary.append(element('strong','',pending?(processingSplit.length?`${pending} 条已结束录音正在自动处理`:`${pending} 条已结束录音待自动上传`):`${attentionCount} 条录音需核对上传状态`),element('p','',`${pendingLabel} ${pending} 条 · 需要处理 ${attentionCount} 条`));
+  if(processingSplit.length){
+   const stages=[['splitting','自动分段'],['split_uploading','分段上传'],['transcribing','等待转写核验']].map(([status,label])=>{const count=processingSplit.filter(j=>j.status===status).length;return count?`${count} 条${label}`:'';}).filter(Boolean);
+   if(stages.length)summary.append(element('p','',stages.join(' · ')));
+  }
+  const waiting=unfinished.filter(j=>!j.deletionWarning&&(j.status==='waiting_connection'||j.splitParts?.some(part=>part.status==='waiting_connection')));
   if(waiting.length){
    if(state.cloudSession?.enabled){
     const validation=['login_required','login_open'].includes(state.cloudSession.state);
@@ -107,21 +150,33 @@ function renderLocalRecorder(){
    summary.append(element('p','',`${waiting.length} 条正在等待${reasons.join('、')}恢复。请保留一个已登录的听悟后台标签页；连接恢复后会自动继续上传，无需反复点重试。`));
    if(waiting.some(j=>j.connectionReason==='permission'))summary.append(element('p','','请在 Chrome「显示 → 开发者」开启「允许 Apple 事件中的 JavaScript」。'));
    }
-  }else if(pending)summary.append(element('p','','已进入自动上传队列；网络恢复后会自动继续，无需反复点重试。'));
+  }else if(pending)summary.append(element('p','',processingSplit.length?'已进入自动处理队列；分段上传后会等待听悟转写核验，全部确认前保留原始临时音频。':'已进入自动上传队列；网络恢复后会自动继续，无需反复点重试。'));
   if(attentionCount)summary.append(element('p','',attention.some(j=>j.needsSplit)?'有超长录音，请核对是否已分段存入听悟；工具已暂停重复上传整条，原始临时音频继续保留。':'有录音需要核对上传结果，暂不重复创建记录；请展开下方记录查看，本机临时音频继续保留。'));
  }
  const list=$('#local-upload-list');list.replaceChildren();
  if(!jobs.length){list.append(element('p','hint','结束录音后，这里会显示上传结果和临时音频清理状态。'));return;}
  for(const job of jobs){
-  const row=element('article','local-upload-row'),info=element('div');
+  const row=element('article','local-upload-row'),info=element('div'),split=isSplitUpload(job);
   info.append(element('strong','',new Date(job.startedAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit'})+' · '+localTime(job.durationSeconds)));
-  const labels={waiting:'等待自动上传',waiting_connection:'等待听悟连接 · 恢复后自动继续',uploading:`正在上传 ${Math.round((job.progress||0)*100)}%`,uploaded:job.audioRemovedAt?'已存听悟 · 本机音频已清理':'已上传听悟 · 正在核对并清理临时音频',retrying:'上传暂未完成 · 将自动重试',attention:job.needsSplit?'需要分段处理 · 本机音频保留':'需要检查 · 本地音频保留'};
-  const description=job.status==='waiting_connection'?(state.cloudSession?.enabled?'等待后台听悟连接或本人登录验证 · 恢复后自动继续':`${labels[job.status]}${job.error?'。'+job.error:''}`):job.deletionWarning||job.error||job.audioCleanupError||labels[job.status]||'等待自动上传';
-  info.append(element('p','hint',(job.interrupted?'录音曾中断，请核对完整性。 ':'')+description));
-  const actions=element('div','local-file-actions'),download=element('a','text-button','下载音频');download.href=`/api/local-audio/${encodeURIComponent(job.id)}?token=${encodeURIComponent(token)}`;download.download='';download.referrerPolicy='no-referrer';if(!job.audioRemovedAt)actions.append(download);const notes=element('a','text-button','文字与笔记');notes.href='#classroom/'+encodeURIComponent(job.id);if(!job.deletionWarning)actions.prepend(notes);
+  const labels={waiting:'等待自动上传',waiting_connection:'等待听悟连接 · 恢复后自动继续',uploading:`正在上传 ${Math.round((job.progress||0)*100)}%`,uploaded:job.audioRemovedAt?'已存听悟 · 本机音频已清理':'已上传听悟 · 正在核对并清理临时音频',resolved:'已处理 · 不再提醒',retrying:'上传暂未完成 · 将自动重试',attention:job.needsSplit?'需要分段处理 · 本机音频保留':'需要检查 · 本地音频保留'};
+  const description=split?splitUploadLabel(job):job.status==='resolved'?(job.deletionWarning||labels.resolved):job.status==='waiting_connection'?(state.cloudSession?.enabled?'等待后台听悟连接或本人登录验证 · 恢复后自动继续':`${labels[job.status]}${job.error?'。'+job.error:''}`):job.deletionWarning||job.error||job.audioCleanupError||labels[job.status]||'等待自动上传';
+  info.append(element('p','hint',(job.interrupted&&job.status!=='resolved'?'录音曾中断，请核对完整性。 ':'')+description));
+  if(split){
+   const error=splitUploadError(job.deletionWarning||job.error||job.audioCleanupError);
+   if(error&&job.status!=='resolved')info.append(element('p','hint',error));
+   renderSplitParts(info,job);
+  }
+  const actions=element('div','local-file-actions');
+  if(!split&&!job.audioRemovedAt){const download=element('a','text-button','下载音频');download.href=`/api/local-audio/${encodeURIComponent(job.id)}?token=${encodeURIComponent(token)}`;download.download='';download.referrerPolicy='no-referrer';actions.append(download);}
+  const notes=element('a','text-button','文字与笔记');notes.href='#classroom/'+encodeURIComponent(job.id);if(!job.deletionWarning)actions.prepend(notes);
   if(job.url){const link=element('a','text-button','在听悟查看 ↗');link.href=job.url;link.target='_blank';link.rel='noopener noreferrer';actions.append(link);}
-  if(!job.deletionWarning&&!job.needsSplit&&job.failureCode!=='UPLOAD_CREATE_UNCONFIRMED'&&['retrying','attention','waiting_connection'].includes(job.status)){const retry=element('button','secondary',job.status==='waiting_connection'?'立即检查':'重试上传');retry.onclick=async()=>{retry.disabled=true;try{toast((await api('local-retry',{id:job.id})).message);await refresh();}catch(e){toast(e.message);}finally{retry.disabled=false;}};actions.append(retry);}
-  const deletion=deletionUI.button({localId:job.id},info.querySelector('strong').textContent);deletion.disabled=job.status==='uploading';actions.append(deletion);
+  if(!split&&!job.deletionWarning&&!job.needsSplit&&job.failureCode!=='UPLOAD_CREATE_UNCONFIRMED'&&['retrying','attention','waiting_connection'].includes(job.status)){const retry=element('button','secondary',job.status==='waiting_connection'?'立即检查':'重试上传');retry.onclick=async()=>{retry.disabled=true;try{toast((await api('local-retry',{id:job.id})).message);await refresh();}catch(e){toast(e.message);}finally{retry.disabled=false;}};actions.append(retry);}
+  if(!split&&!job.deletionWarning&&job.status==='attention'&&job.needsSplit&&job.failureCode!=='UPLOAD_CREATE_UNCONFIRMED'){
+   const retry=element('button','secondary','分段上传');retry.title='请先核对是否已在听悟手动分段上传，避免重复创建。';
+   retry.onclick=async()=>{retry.disabled=true;try{toast((await api('local-retry',{id:job.id})).message);await refresh();}catch(e){toast(e.message);}finally{retry.disabled=false;}};actions.append(retry);
+  }
+  if(job.status==='attention'&&!job.deletionWarning){const resolve=element('button','secondary','已处理，不再提醒');resolve.onclick=async()=>{resolve.disabled=true;try{const result=await api('local-resolve',{id:job.id});toast(result.message||'已处理，不再提醒');await refresh();}catch(e){toast(e.message);}finally{resolve.disabled=false;}};actions.append(resolve);}
+  if(!split){const deletion=deletionUI.button({localId:job.id},info.querySelector('strong').textContent);deletion.disabled=job.status==='uploading';actions.append(deletion);}
   row.append(info,actions);list.append(row);
  }
 }

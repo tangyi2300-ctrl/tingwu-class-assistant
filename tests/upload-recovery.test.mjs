@@ -133,27 +133,27 @@ test('a closed upload gate still discovers audio and round-robin attempts let an
  f.clock+=30000;await q.tick();assert.equal((await q.forLocal(ids[1])).status,'uploaded');assert.equal((await q.forLocal(ids[0])).status,'waiting_connection');assert.equal((await q.status()).pendingCount,1);
 });
 
-test('audio over six hours becomes permanent attention and cannot repeat, including restart',async t=>{
+test('a queue with automatic splitting disabled blocks audio over six hours, including restart',async t=>{
  const audio=wav(21601,1,1),f=await fixture(t,{audio});let requests=0;
- const args={request:async()=>{requests++;assert.fail('oversized audio must not create a cloud task');}};
+ const args={autoSplit:false,request:async()=>{requests++;assert.fail('oversized audio must not create a cloud task');}};
  let q=f.make(args);await q.tick();const job=(await q.status()).jobs[0];assert.equal(job.status,'attention');assert.equal(job.needsSplit,true);assert.equal(job.failureCode,'AUDIO_TOO_LONG');assert.equal(q.pending,false);assert.equal((await f.raw())[ids[0]].nextAttemptAt,undefined);
  f.clock+=86400000;q=f.make(args);await q.tick();await assert.rejects(q.retry(ids[0]),/分段/);assert.equal(requests,0);assert.equal((await f.raw())[ids[0]].attempts,1);assert.deepEqual(await readFile(f.records[0].file),audio);
 });
 
-test('a sparse synthetic WAV over two GiB is rejected before any remote request',async t=>{
+test('a child queue rejects a sparse WAV over two GiB instead of recursively splitting',async t=>{
  const f=await fixture(t),bytes=2*1024**3+46,header=wav().subarray(0,44);
  header.writeUInt32LE(bytes-8,4);header.writeUInt32LE(32000000,24);header.writeUInt32LE(64000000,28);header.writeUInt32LE(bytes-44,40);
  await writeFile(f.records[0].file,header);await truncate(f.records[0].file,bytes);
- const q=f.make({request:async()=>assert.fail('large audio must never create a remote record')});await q.tick();const job=(await q.status()).jobs[0];assert.equal(job.status,'attention');assert.equal(job.needsSplit,true);assert.equal(job.failureCode,'AUDIO_TOO_LARGE');await assert.rejects(q.retry(ids[0]),/2 GiB/);
+ const q=f.make({autoSplit:false,request:async()=>assert.fail('large audio must never create a remote record')});await q.tick();const job=(await q.status()).jobs[0];assert.equal(job.status,'attention');assert.equal(job.needsSplit,true);assert.equal(job.failureCode,'AUDIO_TOO_LARGE');await assert.rejects(q.retry(ids[0]),/2 GiB/);
 });
 
-test('known over-limit legacy jobs migrate without retrying or changing a ticketed upload',async t=>{
+test('a queue with splitting disabled marks legacy limits without changing a ticketed upload',async t=>{
  const f=await fixture(t);await atomicJSON(path.join(f.dir,'uploads.json'),{
   long:{id:'long',status:'retrying',stage:'pending',durationSeconds:21601,attempts:200,nextAttemptAt:f.clock+900000},
   large:{id:'large',status:'retrying',stage:'pending',fileSize:2*1024**3+1,attempts:5},
   remote:{id:'remote',status:'retrying',stage:'upload',durationSeconds:21601,ticket:ticket()}
  });
- const q=f.make();await q.status();const raw=await f.raw();assert.equal(raw.long.status,'attention');assert.equal(raw.long.attempts,200);assert.equal(raw.large.status,'attention');assert.equal(raw.remote.status,'retrying');assert.deepEqual(raw.remote.ticket,ticket());
+ const q=f.make({autoSplit:false});await q.status();const raw=await f.raw();assert.equal(raw.long.status,'attention');assert.equal(raw.long.attempts,200);assert.equal(raw.large.status,'attention');assert.equal(raw.remote.status,'retrying');assert.deepEqual(raw.remote.ticket,ticket());
  await assert.rejects(q.retry('long'),/分段/);await assert.rejects(q.retry('large'),/分段/);assert.equal(raw.long.nextAttemptAt,undefined);
 });
 
