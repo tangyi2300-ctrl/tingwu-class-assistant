@@ -1,5 +1,6 @@
 import {createClassroomUI} from './classroom-ui.js';
 import {createDeletionUI} from './deletion-ui.js';
+import {createAutoStopUI} from './auto-stop-ui.js';
 const $=s=>document.querySelector(s);
 let token=$('meta[name="tingwu-token"]').content;
 const homeClockFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'numeric',day:'numeric',weekday:'long',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
@@ -22,13 +23,14 @@ const LABELS={morning:'上午课前',noon:'中午下课',afternoon:'下午课前
 function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,7000);}
 async function api(name,data={}){
  const r=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Tingwu-Token':token},body:JSON.stringify(data)});
- const result=await r.json();if(!r.ok){const e=Error(result.error||'操作失败');e.status=r.status;throw e;}return result.result;
+ const result=await r.json();if(!r.ok){const e=Error(result.error||'操作失败');e.status=r.status;e.code=result.code;e.control=result.control;throw e;}return result.result;
 }
 const classroomUI=createClassroomUI({api});
+const autoStopUI=createAutoStopUI({api,refresh,toast});
 const deletionUI=createDeletionUI({api,onDeleted:async result=>{toast(result.message);if(location.hash===('#recording/'+result.transId)||location.hash===('#classroom/'+result.localId))location.hash='library';await refresh();}});
 function render(fields=false){
  if(!state)return;
- $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.19.0'}`;
+ $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.19.1'}`;
  if(fields)for(const k of ['morning','noon','afternoon','evening'])$('#'+k).value=state.settings[k];
  const on=state.settings.enabled;
  $('#status-title').textContent=on?'自动课表已启用':'自动课表已暂停';$('#toggle').textContent=on?'暂停课表':'启用课表';$('#status-dot').classList.toggle('on',on);
@@ -50,6 +52,7 @@ function render(fields=false){
  $('#run-health').classList.toggle('warning',!!pending||!!blocked||!!healthIssue);
  $('#run-health').classList.toggle('session-evidence',!!recent);
  renderLocalRecorder();
+ autoStopUI.render(state);
  renderTodaySchedule();
  renderNaming();
  renderLibrary();
@@ -124,7 +127,8 @@ function renderLocalRecorder(){
  const recording=local.recording,ready=local.permission==='authorized'&&!local.stale;
  $('#local-title').textContent=recording?'正在录音 · 临时缓存中':!ready?'需要准备麦克风':'本地录音已就绪';
  $('#local-recorder').classList.toggle('is-recording',recording);
- $('#local-description').textContent=local.error|| (recording?(state.settings.enabled?'可随时点击「结束并上传」提前结束。工作日最晚 12:40 / 19:00 自动结束并上传听悟，核验成功后清理临时音频。':'课表已暂停，请点击「结束并上传」手动结束。上传听悟并核验成功后，自动清理临时音频。'):ready?'启用课表后自动开始，也可以现在开始。课表启用时，工作日最晚 12:40 / 19:00 自动结束并上传，可提前手动结束。':'点击授权麦克风，在系统提示中选择允许。');
+ const cutoff=state.autoStopControls?.active;
+ $('#local-description').textContent=local.error|| (recording?(cutoff&&!cutoff.enabled?'本节不会到点自动结束，请手动点击「结束并上传」。下一节仍按课表执行。':!state.settings.enabled?'课表已暂停，请点击「结束并上传」手动结束。上传听悟并核验成功后，自动清理临时音频。':cutoff?`本节将在 ${cutoff.time} 自动结束并上传，也可提前手动结束。`:state.autoStopControls?'本次录音没有自动结束安排，请手动点击「结束并上传」。':'可随时点击「结束并上传」提前结束。工作日最晚 12:40 / 19:00 自动结束并上传听悟，核验成功后清理临时音频。'):ready?'启用课表后自动开始，也可以现在开始。课表启用时，工作日最晚 12:40 / 19:00 自动结束并上传，可提前手动结束。':'点击授权麦克风，在系统提示中选择允许。');
  $('#local-permission').hidden=local.permission==='authorized';
  $('#local-start').hidden=recording;$('#local-start').disabled=!ready||state.busy;
  $('#local-stop').hidden=!recording;
@@ -326,6 +330,7 @@ function renderNaming(){
  }
 }
 function showServiceDisconnected(){
+ autoStopUI.disconnect();
  $('#service-alert').hidden=false;
  $('#status-title').textContent='后台连接中断';$('#status-dot').classList.remove('on');
  $('#run-health').textContent='自动录音状态待确认，正在等待后台恢复。';$('#run-health').classList.add('warning');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AUTO_STOP_TIMES,automaticStopDeadline,runAutomaticStopCycle} from '../desktop/automatic-stop.mjs';
+import {AUTO_STOP_TIMES,automaticStopDeadline,runAutomaticStopCycle,skipAutomaticStopForDate,automaticStopControls,setAutomaticStopForSession} from '../desktop/automatic-stop.mjs';
 
 const at=value=>new Date(value.includes('T')?value+'+08:00':'2026-11-30T'+value+'+08:00');
 const recording=(id='record-one',started='09:55:00')=>({id,startedAt:at(started).getTime(),status:'recording',durationSeconds:10});
@@ -111,4 +111,125 @@ test('restart reconciles an already saved pending target without sending another
  h.state.sessionRuns={'2026-11-30:morning':{recordId:record.id,status:'confirmed',health:{status:'recording'}}};
  await h.cycle();assert.deepEqual(h.stops,[]);assert.equal(h.state.autoStops[event.id].status,'ended');
  assert.equal(h.state.sessionRuns['2026-11-30:morning'].automaticallyEndedAt,record.endedAt);assert.equal(h.state.sessionRuns['2026-11-30:morning'].health.status,'ended');assert.match(h.state.sessionRuns['2026-11-30:morning'].health.message,/自动结束/);
+});
+
+test('a skipped afternoon remains recording after cutoff and after restart or midnight',async()=>{
+ const h=harness('18:59:00',recording('kept-afternoon','13:50:00'));
+ skipAutomaticStopForDate(h.state,{date:'2026-11-30',kind:'afternoon'},h.now());await h.save();
+ for(const time of ['19:00:00','23:59:00','2026-12-01T08:00:00']){
+  h.reload();h.advance(time);assert.equal((await h.cycle()).blockStarts,false);assert.deepEqual(h.stops,[]);assert.equal(h.status.recording,true);
+ }
+ assert.equal(h.state.settings.enabled,true);
+});
+
+test('an afternoon exception leaves the morning and later dates with their normal cutoff',async()=>{
+ const morning=harness();skipAutomaticStopForDate(morning.state,{date:'2026-11-30',kind:'afternoon'},morning.now());await morning.cycle();assert.deepEqual(morning.stops,['record-one']);
+ const next=harness('2026-12-01T19:00:00',recording('next-afternoon','2026-12-01T13:50:00'));
+ next.state.autoStopExceptions={'2026-11-30:afternoon':{date:'2026-11-30',kind:'afternoon',skippedAt:at('18:59:00').getTime()}};
+ await next.cycle();assert.deepEqual(next.stops,['next-afternoon']);
+});
+
+test('exceptions accept only the current Shanghai date and a valid class period',()=>{
+ for(const entry of [{date:'2026-12-01',kind:'afternoon'},{date:'2026-11-30',kind:'evening'},{date:'bad',kind:'afternoon'}]){
+  const state={};assert.throws(()=>skipAutomaticStopForDate(state,entry,at('18:59:00')),/只能跳过今天/);assert.deepEqual(state,{});
+ }
+ const state={};skipAutomaticStopForDate(state,{date:'2026-11-30',kind:'afternoon'},new Date('2026-11-30T10:59:00Z'));
+ assert.ok(state.autoStopExceptions['2026-11-30:afternoon']);
+});
+
+test('a skip arriving while stop intent is saved prevents the command',async()=>{
+ const h=harness('19:00:00',recording('afternoon','13:50:00')),save=h.save;
+ h.save=async()=>{skipAutomaticStopForDate(h.state,{date:'2026-11-30',kind:'afternoon'},h.now());await save();};
+ assert.equal((await h.cycle()).blockStarts,false);assert.deepEqual(h.stops,[]);assert.equal(h.status.recording,true);
+});
+
+test('a date exception overrides an already retrying stop without blocking future starts',async()=>{
+ const active=recording('afternoon','13:50:00'),h=harness('19:00:31',active),deadline=automaticStopDeadline(active);
+ h.state.autoStops={[deadline.id]:{...deadline,status:'retrying',lastAttemptAt:at('19:00:00').getTime()}};
+ skipAutomaticStopForDate(h.state,{date:'2026-11-30',kind:'afternoon'},h.now());await h.save();h.reload();
+ assert.equal((await h.cycle()).blockStarts,false);assert.deepEqual(h.stops,[]);assert.equal(h.status.recording,true);
+});
+
+test('session controls describe today and the active period without changing the original schedule',()=>{
+ const h=harness('13:55:00',recording('active-afternoon','13:50:00'));
+ const controls=automaticStopControls(h.state,h.status.active,h.now());
+ assert.equal(controls.today.date,'2026-11-30');assert.equal(controls.today.morning.available,false);
+ assert.equal(controls.today.afternoon.available,true);assert.equal(controls.today.afternoon.active,true);
+ assert.equal(controls.active.recordId,'active-afternoon');assert.equal(controls.active.dueAt,at('19:00:00').getTime());
+ assert.equal(controls.active.enabled,true);assert.equal(controls.active.overdue,false);
+ assert.equal(h.state.autoStopExceptions,undefined);assert.equal(h.state.settings.enabled,true);
+});
+
+test('session switch is reversible, persistent, and isolated from later dates',async()=>{
+ const h=harness('18:59:00',recording('afternoon','13:50:00'));
+ const request={date:'2026-11-30',kind:'afternoon'};
+ const closed=setAutomaticStopForSession(h.state,{...request,enabled:false},h.now(),h.status.active);
+ assert.equal(closed.enabled,false);await h.save();h.reload();h.advance('19:00:00');
+ assert.equal(automaticStopControls(h.state,h.status.active,h.now()).active.enabled,false);
+ assert.equal((await h.cycle()).blockStarts,false);assert.deepEqual(h.stops,[]);
+ const restored=setAutomaticStopForSession(h.state,{...request,enabled:true,confirmOverdue:true},h.now(),h.status.active);
+ assert.equal(restored.enabled,true);assert.equal(restored.overdue,true);assert.equal(h.state.autoStopExceptions['2026-11-30:afternoon'],undefined);
+ await h.save();h.reload();await h.cycle();assert.deepEqual(h.stops,['afternoon']);
+ assert.equal(h.state.settings.enabled,true);
+});
+
+test('closed switch remains local to its period and does not change the next workday',()=>{
+ const state={settings:{enabled:true}};
+ setAutomaticStopForSession(state,{date:'2026-11-30',kind:'afternoon',enabled:false},at('09:00:00'));
+ const today=automaticStopControls(state,null,at('09:00:00'));
+ assert.equal(today.today.morning.enabled,true);assert.equal(today.today.afternoon.enabled,false);
+ const next=automaticStopControls(state,null,at('2026-12-01T09:00:00'));
+ assert.equal(next.today.morning.enabled,true);assert.equal(next.today.afternoon.enabled,true);
+});
+
+test('cross-midnight active recording can restore its own Friday period on a weekend',async()=>{
+ const active=recording('friday','2026-11-27T13:50:00');
+ const h=harness('2026-11-27T18:59:00',active),request={date:'2026-11-27',kind:'afternoon'};
+ setAutomaticStopForSession(h.state,{...request,enabled:false},h.now(),active);await h.save();h.reload();h.advance('2026-11-28T08:00:00');
+ const controls=automaticStopControls(h.state,active,h.now());
+ assert.equal(controls.today.date,'2026-11-28');assert.equal(controls.today.morning.available,false);assert.equal(controls.today.afternoon.available,false);
+ assert.equal(controls.active.date,'2026-11-27');assert.equal(controls.active.available,true);assert.equal(controls.active.enabled,false);assert.equal(controls.active.overdue,true);
+ setAutomaticStopForSession(h.state,{...request,enabled:true,confirmOverdue:true},h.now(),active);await h.save();await h.cycle();assert.deepEqual(h.stops,['friday']);
+});
+
+test('restoring an overdue active session requires explicit confirmation before any mutation',()=>{
+ const active=recording('afternoon','13:50:00'),now=at('19:00:00');
+ for(const confirmOverdue of [undefined,false,'true',1,null]){
+  const state={settings:{enabled:true},autoStopExceptions:{'2026-11-30:afternoon':{date:'2026-11-30',kind:'afternoon',skippedAt:at('18:59:00').getTime()}}};
+  const before=structuredClone(state);
+  assert.throws(()=>setAutomaticStopForSession(state,{date:'2026-11-30',kind:'afternoon',enabled:true,confirmOverdue},now,active),error=>{
+   assert.equal(error.statusCode,409);assert.equal(error.code,'AUTO_STOP_CONFIRM_REQUIRED');
+   assert.equal(error.control.recordId,'afternoon');assert.equal(error.control.enabled,false);assert.equal(error.control.overdue,true);return true;
+  });
+  assert.deepEqual(state,before);
+ }
+});
+
+test('confirmation does not authorize restoring a non-active expired or historical period',()=>{
+ const state={settings:{enabled:true}},before=structuredClone(state);
+ assert.throws(()=>setAutomaticStopForSession(state,{date:'2026-11-30',kind:'afternoon',enabled:true,confirmOverdue:true},at('19:01:00')));
+ assert.throws(()=>setAutomaticStopForSession(state,{date:'2026-11-27',kind:'afternoon',enabled:true,confirmOverdue:true},at('19:01:00'),recording('current','13:50:00')));
+ assert.deepEqual(state,before);
+});
+
+test('session control rejects non-booleans, unrelated history, weekends and expired inactive targets without mutation',()=>{
+ const now=at('19:01:00'),active=recording('afternoon','13:50:00');
+ for(const [request,record] of [
+  [{date:'2026-11-30',kind:'afternoon',enabled:'false'},active],
+  [{date:'2026-11-30',kind:'evening',enabled:false},active],
+  [{date:'2026-11-29',kind:'afternoon',enabled:false},active],
+  [{date:'2026-11-30',kind:'morning',enabled:false},active],
+  [{date:'2026-11-30',kind:'afternoon',enabled:false},null],
+  [{date:'2026-11-27',kind:'afternoon',enabled:true},{...recording('saved','2026-11-27T13:50:00'),status:'saved'}]
+ ]){
+  const state={settings:{enabled:true},autoStopExceptions:{'2026-11-27:afternoon':{date:'2026-11-27',kind:'afternoon',skippedAt:1}}},before=structuredClone(state);
+  assert.throws(()=>setAutomaticStopForSession(state,request,now,record));assert.deepEqual(state,before);
+ }
+ const state={};assert.throws(()=>setAutomaticStopForSession(state,{date:'2026-11-28',kind:'afternoon',enabled:false},at('2026-11-28T09:00:00')));assert.deepEqual(state,{});
+});
+
+test('pausing the schedule does not prevent managing a per-session exception',()=>{
+ const state={settings:{enabled:false}},now=at('13:55:00'),active=recording('afternoon','13:50:00');
+ setAutomaticStopForSession(state,{date:'2026-11-30',kind:'afternoon',enabled:false},now,active);
+ assert.equal(automaticStopControls(state,active,now).active.enabled,false);assert.equal(state.settings.enabled,false);
 });

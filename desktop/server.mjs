@@ -6,7 +6,7 @@ import {createLocalUploads} from './local-uploads.mjs';
 import {createClassroom} from './classroom.mjs';
 import {createNoteSync} from './note-sync.mjs';
 import {showEndReminder} from './end-reminder.mjs';
-import {runAutomaticStopCycle,AUTO_STOP_TIMES} from './automatic-stop.mjs';
+import {runAutomaticStopCycle,AUTO_STOP_TIMES,skipAutomaticStopForDate,automaticStopControls,setAutomaticStopForSession} from './automatic-stop.mjs';
 import {finishLocalRecording} from './finish-recording.mjs';
 import {initializeBackgroundSession} from './background-session-init.mjs';
 import {createRecordingDeletion} from './recording-deletion.mjs';
@@ -163,13 +163,16 @@ async function monitorNaming(){
  }catch(e){state.naming.error=e.message;await save();}
  finally{namingBusy=false;}
 }
-const files={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/classroom-ui.js':'classroom-ui.js','/deletion-ui.js':'deletion-ui.js','/icon.png':'../extension/icon.png'};
+const files={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/auto-stop-ui.js':'auto-stop-ui.js','/classroom-ui.js':'classroom-ui.js','/deletion-ui.js':'deletion-ui.js','/icon.png':'../extension/icon.png'};
 function respond(res,code,body,type='application/json'){res.writeHead(code,{'Content-Type':type,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'"});res.end(typeof body==='string'||Buffer.isBuffer(body)?body:JSON.stringify(body));}
 const server=http.createServer(async(req,res)=>{
  try{
   if(req.headers.host!==`${HOST}:${PORT}`)return respond(res,403,{error:'invalid host'});
   const url=new URL(req.url,origin);
-  if(req.method==='GET' && url.pathname==='/api/status')return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,version:'0.19.0',cloudSession:await cloudSessionStatus(),local:{...await recorder.status(),uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
+  if(req.method==='GET' && url.pathname==='/api/status'){
+   const localStatus=await recorder.status(),active=localStatus.recording&&!localStatus.stale?localStatus.active:null;
+   return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,autoStopControls:automaticStopControls(state,active),version:'0.19.1',cloudSession:await cloudSessionStatus(),local:{...localStatus,uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
+  }
   if(req.method==='GET' && /^\/api\/local-audio\/[a-zA-Z0-9-]{1,80}$/.test(url.pathname)){
    if(url.searchParams.get('token')!==token)return respond(res,403,{error:'下载权限无效，请刷新页面'});
    const id=url.pathname.split('/').at(-1),record=(await recorder.records()).find(r=>r.id===id&&['saved','interrupted'].includes(r.status));
@@ -183,6 +186,23 @@ const server=http.createServer(async(req,res)=>{
    const chunks=[];let size=0;for await(const c of req){size+=c.length;if(size>(url.pathname==='/api/classroom-notes'?650000:16384))return respond(res,413,{error:'请求过大'});chunks.push(c);}
    const body=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');let result;
    if(preview)throw Error('这是审查预览，不会修改听悟录音或正式设置');
+   if(url.pathname==='/api/auto-stop-set'){
+    const current=await recorder.status();
+    if(current.stale)throw Error('录音状态尚未确认，请稍后再修改本节自动结束');
+    if(autoStopBusy)throw Error('正在核对自动结束，请稍后重试');
+    const active=current.recording?current.active:null;
+    const control=setAutomaticStopForSession(state,body,new Date(),active);
+    await save();
+    const message=control.enabled?'本节已恢复自动结束':'本节不会自动结束，请手动结束录音；下一节照常';
+    await log(message).catch(()=>{});return respond(res,200,{ok:true,result:{message,control,autoStopControls:automaticStopControls(state,active)}});
+   }
+   if(url.pathname==='/api/auto-stop-skip'){
+    if(autoStopBusy)throw Error('自动结束正在检查中，请立即重试');
+    const entry=skipAutomaticStopForDate(state,body);
+    await save();
+    const message=`已跳过 ${entry.date} ${entry.kind==='morning'?'上午':'下午'} ${AUTO_STOP_TIMES[entry.kind]} 的自动结束，请手动结束录音`;
+    await log(message);return respond(res,200,{ok:true,result:{message,exception:entry}});
+   }
    if(url.pathname==='/api/session-login'){
     if(sessionSwitchPending||uploads.busy||namingBusy||library.busy||details.busy||noteSync.busy)throw Error('正在完成听悟任务，请稍后连接后台会话');
     sessionSwitchPending=true;
@@ -285,7 +305,7 @@ const server=http.createServer(async(req,res)=>{
    return respond(res,200,body,type);
   }
   respond(res,404,{error:'not found'});
- }catch(e){respond(res,e.statusCode||400,{error:e.message});}
+ }catch(e){respond(res,e.statusCode||400,{error:e.message,...(e.code==='AUTO_STOP_CONFIRM_REQUIRED'?{code:e.code,control:e.control}:{})});}
 });
 server.on('error',e=>{console.error(e);process.exit(1);});
 server.listen(PORT,HOST,()=>console.log('听课搭子已启动：'+origin));
