@@ -115,6 +115,39 @@ test('a multipart retry preserves its exact remote ID and checkpoint across rest
  f.clock+=30000;q=f.make({makeClient});await q.tick();assert.equal((await q.status()).jobs[0].status,'uploaded');assert.equal(uploads,2);assert.equal(f.requests.filter(b=>b.action==='generatePutLink').length,1);
 });
 
+test('a response timeout resumes the existing five-MiB checkpoint with slower-network settings after restart',async t=>{
+ const audio=wav(400),f=await fixture(t,{audio}),remote=ticket(),clientSettings=[],attempts=[];
+ const legacy={file:f.records[0].file,fileSize:audio.length,name:remote.sts.fileKey,partSize:5*1024*1024,uploadId:'unit-original-five-mib-upload',doneParts:[]};
+ await atomicJSON(path.join(f.dir,'uploads.json'),{[ids[0]]:{id:ids[0],startedAt:epoch,status:'retrying',stage:'upload',progress:0,attempts:1,transId:remote.transId,ticket:remote,checkpoint:legacy}});
+ const acknowledged={number:1,etag:'unit-original-part-etag'};let first=true;
+ const makeClient=options=>{
+  clientSettings.push(options);
+  return {multipartUpload:async(key,file,options)=>{
+   assert.equal(key,remote.sts.fileKey);assert.equal(file,f.records[0].file);
+   assert.equal(options.parallel,2);assert.equal(options.partSize,1024*1024);
+   assert.equal(options.checkpoint.partSize,5*1024*1024,'legacy part boundaries must not be rewritten');
+   assert.equal(options.checkpoint.uploadId,legacy.uploadId);
+   attempts.push(structuredClone(options.checkpoint));
+   if(first){
+    first=false;await options.progress(.25,{...options.checkpoint,doneParts:[acknowledged]});
+    throw Object.assign(Error('Response timeout for 60000ms'),{name:'ResponseTimeoutError'});
+   }
+   assert.deepEqual(options.checkpoint,{...legacy,doneParts:[acknowledged]});
+   return {res:{status:200}};
+  }};
+ };
+ let q=f.make({makeClient});await q.tick();
+ const persisted=(await f.raw())[ids[0]];
+ assert.equal(persisted.status,'retrying');assert.equal(persisted.stage,'upload');assert.equal(persisted.transId,remote.transId);
+ assert.deepEqual(persisted.checkpoint,{...legacy,doneParts:[acknowledged]});
+ f.clock=persisted.nextAttemptAt;q=f.make({makeClient});await q.tick();
+ assert.equal((await q.forLocal(ids[0])).status,'uploaded');assert.equal(attempts.length,2);
+ assert.ok(clientSettings.every(options=>options.timeout===600000));
+ assert.equal(f.requests.filter(body=>body.action==='generatePutLink').length,0,'an existing remote recording must not be created again');
+ const notified=f.requests.filter(body=>body.action==='syncPutLink');assert.equal(notified.length,1);assert.equal(notified[0].transId,remote.transId);
+ assert.deepEqual(await readFile(f.records[0].file),audio);
+});
+
 test('friendly-prefix SDK errors still redact upload credentials and signed URLs from public state and logs',async t=>{
  const f=await fixture(t),q=f.make({makeClient:()=>({multipartUpload:async()=>{throw Error('录音上传失败 unit-secret unit-token https://unit.oss-cn-hangzhou.aliyuncs.com/audio?signature=unit-signature');}})});
  await q.tick();assert.equal((await q.status()).jobs[0].status,'retrying');

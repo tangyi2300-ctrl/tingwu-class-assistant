@@ -43,7 +43,7 @@ export function uploadBody(record,bytes){
 export function clientOptions(ticket){
  const s=ticket?.sts,u=new URL(s?.endpoint?.includes('://')?s.endpoint:'https://'+s?.endpoint);
  if(u.protocol!=='https:'||!/^oss-[a-z0-9-]+\.aliyuncs\.com$/.test(u.hostname)||u.port||u.username||u.password||!s?.bucket||!s?.fileKey||!s?.accessKeyId||!s?.accessKeySecret||!s?.securityToken)throw Error('听悟上传凭证无效');
- return {endpoint:u.origin,region:u.hostname.split('.')[0],bucket:s.bucket,accessKeyId:s.accessKeyId,accessKeySecret:s.accessKeySecret,stsToken:s.securityToken,secure:true,timeout:60000};
+ return {endpoint:u.origin,region:u.hostname.split('.')[0],bucket:s.bucket,accessKeyId:s.accessKeyId,accessKeySecret:s.accessKeySecret,stsToken:s.securityToken,secure:true,timeout:600000};
 }
 export function createLocalUploads({dir,recorder,request=requestTingwu,makeClient=options=>new OSS(options),onUploaded=async()=>{},log=async()=>{},canUpload=()=>true,isSuppressed=()=>false,isDeleted=()=>false,deletionWarning=()=>'',withAudioCleanup=async(_id,work)=>work(),clearAudio=clearUploadedAudio,now=Date.now,autoSplit=true,autoCleanup=true,splitOptions={},probeAudio=probeCloudAudio}){
  const file=path.join(dir,'uploads.json');let jobs={},busy=false,initialization=null,write=Promise.resolve();const groups=new Map();
@@ -121,7 +121,9 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
    const options=clientOptions(job.ticket),client=makeClient(options),key=job.ticket.sts.fileKey;
    // Tingwu grants write-only OSS credentials: HEAD/GetObject is forbidden.
    // Keep a checkpoint and accept only the upload service's success response.
-   const result=await client.multipartUpload(key,record.file,{mime:'audio/wav',parallel:4,partSize:5*1024*1024,checkpoint:job.checkpoint,progress:async(p,checkpoint)=>{job.progress=p;if(checkpoint)job.checkpoint=checkpoint;await save();}});
+   // New uploads use smaller parts; the SDK must retain an existing
+   // checkpoint's own partSize, uploadId and acknowledged part boundaries.
+   const result=await client.multipartUpload(key,record.file,{mime:'audio/wav',parallel:2,partSize:1024*1024,checkpoint:job.checkpoint,progress:async(p,checkpoint)=>{job.progress=p;if(checkpoint)job.checkpoint=checkpoint;await save();}});
    if(result?.res?.status!==200)throw Error('远端上传结果未确认，本地音频保留');
    job.stage='notify';job.progress=1;delete job.checkpoint;await save();
   }

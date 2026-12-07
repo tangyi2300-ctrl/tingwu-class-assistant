@@ -171,7 +171,7 @@ const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,origin);
   if(req.method==='GET' && url.pathname==='/api/status'){
    const localStatus=await recorder.status(),active=localStatus.recording&&!localStatus.stale?localStatus.active:null;
-   return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,autoStopControls:automaticStopControls(state,active),version:'0.19.1',cloudSession:await cloudSessionStatus(),local:{...localStatus,uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
+   return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,autoStopControls:automaticStopControls(state,active),version:'0.19.2',cloudSession:await cloudSessionStatus(),local:{...localStatus,uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
   }
   if(req.method==='GET' && /^\/api\/local-audio\/[a-zA-Z0-9-]{1,80}$/.test(url.pathname)){
    if(url.searchParams.get('token')!==token)return respond(res,403,{error:'下载权限无效，请刷新页面'});

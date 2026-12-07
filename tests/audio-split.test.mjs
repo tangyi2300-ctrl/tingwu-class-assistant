@@ -40,14 +40,16 @@ function assertCoverage(plan,{maxDurationSeconds=21600,maxBytes=2*1024**3}={}){
  assert.equal(cursor,plan.source.frameCount);
 }
 
-test('default six-hour cap keeps a two-hour tail and balances earlier audio in exact frames',async t=>{
+test('default six-hour cap uses the fewest parts and retains a two-hour tail when it fits',async t=>{
  for(const [frames,expected] of [
-  [21600,[21600]],[21601,[14401,7200]],[28800,[21600,7200]],
-  [43200,[18000,18000,7200]],[79201,[18001,18000,18000,18000,7200]]
+  [21600,[21600]],[21601,[14401,7200]],[22572,[15372,7200]],[28800,[21600,7200]],
+  [28801,[14401,14400]],[36000,[18000,18000]],[43200,[21600,21600]],
+  [43201,[18001,18000,7200]],[79201,[19801,19800,19800,19800]]
  ]){
   const f=await fixture(t,{frames,sampleRate:1,bitsPerSample:8});
   const before=await stat(f.file),plan=await planPCMParts(f.file);
   assert.deepEqual(plan.parts.map(p=>p.frameCount),expected);assertCoverage(plan);
+  assert.equal(plan.parts.length,Math.ceil(frames/21600));
   const after=await stat(f.file);assert.equal(after.mtimeMs,before.mtimeMs);assert.deepEqual(await readFile(f.file),f.bytes);
  }
 });
@@ -69,9 +71,21 @@ test('duration and byte ceilings both apply, including a high-rate tail that mus
  assertCoverage(plan,{maxDurationSeconds:6,maxBytes:64});
  const fractional=await fixture(t,{frames:60,sampleRate:4});
  const pieces=await planPCMParts(fractional.file,{maxDurationSeconds:4.25,tailSeconds:1.25});
- assert.deepEqual(pieces.parts.map(p=>p.frameCount),[14,14,14,13,5]);assertCoverage(pieces,{maxDurationSeconds:4.25});
+ assert.deepEqual(pieces.parts.map(p=>p.frameCount),[15,15,15,15]);assertCoverage(pieces,{maxDurationSeconds:4.25});
  const noTail=await planPCMParts(f.file,{maxDurationSeconds:6,tailSeconds:0});
  assert.deepEqual(noTail.parts.map(p=>p.frameCount),[48,47]);
+});
+
+test('a stricter byte cap still uses two parts when possible and more only when necessary',async t=>{
+ const f=await fixture(t,{frames:95,sampleRate:10});
+ // Each frame is two bytes: 144-byte WAVs permit at most 50 frames, even
+ // though the six-second duration cap would permit 60 frames.
+ const two=await planPCMParts(f.file,{maxDurationSeconds:6,tailSeconds:2,maxBytes:144});
+ assert.deepEqual(two.parts.map(p=>p.frameCount),[48,47]);
+ assert.equal(two.parts.length,2);assertCoverage(two,{maxDurationSeconds:6,maxBytes:144});
+ const four=await planPCMParts(f.file,{maxDurationSeconds:6,tailSeconds:2,maxBytes:104});
+ assert.equal(four.parts.length,4);assertCoverage(four,{maxDurationSeconds:6,maxBytes:104});
+ assert.deepEqual(await readFile(f.file),f.bytes);
 });
 
 test('odd 8-bit PCM parts include RIFF padding in fileSize and byte ceilings, but not in their PCM digest',async t=>{

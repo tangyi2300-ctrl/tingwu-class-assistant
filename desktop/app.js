@@ -30,7 +30,7 @@ const autoStopUI=createAutoStopUI({api,refresh,toast});
 const deletionUI=createDeletionUI({api,onDeleted:async result=>{toast(result.message);if(location.hash===('#recording/'+result.transId)||location.hash===('#classroom/'+result.localId))location.hash='library';await refresh();}});
 function render(fields=false){
  if(!state)return;
- $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.19.1'}`;
+ $('#app-version').textContent=state.preview?'界面预览':`桌面版 · v${state.version||'0.19.2'}`;
  if(fields)for(const k of ['morning','noon','afternoon','evening'])$('#'+k).value=state.settings[k];
  const on=state.settings.enabled;
  $('#status-title').textContent=on?'自动课表已启用':'自动课表已暂停';$('#toggle').textContent=on?'暂停课表':'启用课表';$('#status-dot').classList.toggle('on',on);

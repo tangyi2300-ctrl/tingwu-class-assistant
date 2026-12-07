@@ -101,7 +101,11 @@ export async function planPCMParts(file,{maxDurationSeconds=21600,tailSeconds=72
   if(source.frameCount<=limit){counts=[source.frameCount];}
   else{
    const tail=tailSeconds>=source.frameCount/source.sampleRate?source.frameCount:Math.floor(tailSeconds*source.sampleRate);
-   counts=[...balanced(source.frameCount-tail,limit),...balanced(tail,limit)];
+   const minimal=balanced(source.frameCount,limit);
+   const withTail=[...balanced(source.frameCount-tail,limit),...balanced(tail,limit)];
+   // Keep the preferred tail only when it does not add an upload. In
+   // particular, any recording that fits in two valid parts stays two parts.
+   counts=withTail.length===minimal.length?withTail:minimal;
   }
   let startFrame=0;
   const parts=counts.map(frameCount=>{
