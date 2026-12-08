@@ -7,11 +7,15 @@ import {stampFromRecord} from './naming.mjs';
 import path from 'node:path';
 import {clearUploadedAudio,probeCloudAudio} from './audio-retention.mjs';
 import {createSplitGroup} from './split-uploads.mjs';
+import {lstat} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 const MAX_DURATION=21600,MAX_BYTES=2*1024**3;
 const PENDING_STATUSES=new Set(['waiting','retrying','waiting_connection','uploading','splitting','split_uploading','transcribing']);
 const FINISHED_STATUSES=new Set(['uploaded','resolved','completed']);
 const CONNECTION_MESSAGES={tab:'请保留一个已登录的听悟标签页；连接恢复后自动上传，本机录音已保留',login:'请在听悟完成登录；登录恢复后自动上传，本机录音已保留',permission:'请开启 Chrome「显示 → 开发者 → 允许 Apple 事件中的 JavaScript」；恢复后自动上传，本机录音已保留',background:'后台听悟连接暂不可用；网络恢复后会自动继续，本机录音已保留'};
 const CREATE_UNCONFIRMED='创建上传任务的结果未确认，请先核对听悟记录，避免重复上传；本机音频已保留';
+const CLOUD_FAILED='听悟处理这条录音时出现异常，本机录音和笔记已保留，可重试上传';
+const cloudState=status=>status===0?'ready':status===1?'processing':status===2?'failed':'unconfirmed';
 function connectionReason(error){
  const reason={TINGWU_NO_TAB:'tab',TINGWU_NOT_LOGGED_IN:'login',TINGWU_SCRIPT_DISABLED:'permission',TINGWU_BACKGROUND_UNAVAILABLE:'background'}[error.code];
  if(reason)return reason;
@@ -35,18 +39,19 @@ export function safeUploadDiagnostic(error,ticket){
  for(const value of Object.values(ticket?.sts||{}))if(typeof value==='string'&&value.length>5)message=message.split(value).join('[hidden]');
  return message.replace(/https?:\/\/[^\s"'<>]+/g,'[upload URL]').replace(/[\r\n\t]+/g,' ').slice(0,400);
 }
-export function uploadBody(record,bytes){
+export function uploadBody(record,bytes,taskId='local-'+record.id){
  const stamp=stampFromRecord('',record.startedAt);
  if(!stamp)throw Error('录音开始时间不可用');
- return {action:'generatePutLink',version:'1.0',taskId:'local-'+record.id,useSts:1,fileSize:bytes,dirId:0,fileContentType:'audio/wav',tag:{showName:`${stamp.date} ${stamp.time} 记录`,fileFormat:'wav',fileType:'local',lang:'fspk',roleSplitNum:0,translateSwitch:0,transTargetValue:0,originalTag:'{"isVideo":0}',client:'web'}};
+ return {action:'generatePutLink',version:'1.0',taskId,useSts:1,fileSize:bytes,dirId:0,fileContentType:'audio/wav',tag:{showName:`${stamp.date} ${stamp.time} 记录`,fileFormat:'wav',fileType:'local',lang:'fspk',roleSplitNum:0,translateSwitch:0,transTargetValue:0,originalTag:'{"isVideo":0}',client:'web'}};
 }
 export function clientOptions(ticket){
  const s=ticket?.sts,u=new URL(s?.endpoint?.includes('://')?s.endpoint:'https://'+s?.endpoint);
  if(u.protocol!=='https:'||!/^oss-[a-z0-9-]+\.aliyuncs\.com$/.test(u.hostname)||u.port||u.username||u.password||!s?.bucket||!s?.fileKey||!s?.accessKeyId||!s?.accessKeySecret||!s?.securityToken)throw Error('听悟上传凭证无效');
  return {endpoint:u.origin,region:u.hostname.split('.')[0],bucket:s.bucket,accessKeyId:s.accessKeyId,accessKeySecret:s.accessKeySecret,stsToken:s.securityToken,secure:true,timeout:600000};
 }
-export function createLocalUploads({dir,recorder,request=requestTingwu,makeClient=options=>new OSS(options),onUploaded=async()=>{},log=async()=>{},canUpload=()=>true,isSuppressed=()=>false,isDeleted=()=>false,deletionWarning=()=>'',withAudioCleanup=async(_id,work)=>work(),clearAudio=clearUploadedAudio,now=Date.now,autoSplit=true,autoCleanup=true,splitOptions={},probeAudio=probeCloudAudio}){
+export function createLocalUploads({dir,recorder,request=requestTingwu,makeClient=options=>new OSS(options),onUploaded=async()=>{},log=async()=>{},canUpload=()=>true,isSuppressed=()=>false,isDeleted=()=>false,deletionWarning=()=>'',withAudioCleanup=async(_id,work)=>work(),clearAudio=clearUploadedAudio,now=Date.now,autoSplit=true,autoCleanup=true,monitorCloud=false,splitOptions={},probeAudio=probeCloudAudio}){
  const file=path.join(dir,'uploads.json');let jobs={},busy=false,initialization=null,write=Promise.resolve();const groups=new Map();
+ const availability=new Map();
  const save=()=>{const snapshot=structuredClone(jobs);write=write.catch(()=>{}).then(()=>atomicJSON(file,snapshot));return write;};
  async function init(){
   if(!initialization)initialization=(async()=>{
@@ -79,17 +84,68 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
  async function discover(){
   await init();let changed=false;
   for(const record of await recorder.records())if(['saved','interrupted'].includes(record.status)&&!jobs[record.id]&&!record.audioRemovedAt&&!isSuppressed(record.id)){
-   jobs[record.id]={id:record.id,startedAt:record.startedAt,status:'waiting',stage:'pending',progress:0,attempts:0,interrupted:record.status==='interrupted'};changed=true;
+   jobs[record.id]={id:record.id,startedAt:record.startedAt,status:'waiting',stage:'pending',progress:0,attempts:0,attemptNumber:1,taskId:'local-'+record.id,interrupted:record.status==='interrupted'};changed=true;
   }
   if(changed)await save();
  }
  const pendingJob=j=>PENDING_STATUSES.has(j.status)&&!isSuppressed(j.id)&&!isDeleted(j.id);
- function publicJob(j){return {audioRemovedAt:j.audioRemovedAt||null,audioCleanupError:j.audioCleanupError||null,deletionWarning:deletionWarning(j.id),id:j.id,startedAt:j.startedAt,status:j.status,progress:j.progress,error:j.error,connectionReason:j.connectionReason||null,needsSplit:j.needsSplit===true,failureCode:j.failureCode||null,durationSeconds:j.durationSeconds,interrupted:j.interrupted,transId:j.transId,url:j.transId?`https://tingwu.aliyun.com/doc/transcripts/${j.transId}`:null,resolvedAt:j.resolvedAt||null,resolvedTransIds:j.resolvedTransIds||[],splitCount:j.splitCount||0,splitParts:(j.splitParts||[]).map(part=>({...part}))};}
- async function status(){
-  await init();const visible=Object.values(jobs).filter(j=>!isDeleted(j.id));
+ async function refreshAvailability(){
+  const records=await recorder.records(),active=typeof recorder.status==='function'?await recorder.status():null;
+  availability.clear();
+  for(const record of records){
+   const value={saved:['saved','interrupted'].includes(record.status),active:active?.active?.id===record.id&&(active.recording||active.stale),file:record.file,exists:false};
+   if(value.saved&&!record.audioRemovedAt&&record.file){try{const s=await lstat(record.file);value.exists=s.isFile()&&!s.isSymbolicLink();}catch{}}
+   availability.set(record.id,value);
+  }
+  for(const record of records)if(record.recoveredFrom){
+   if(isSuppressed(record.id)||isDeleted(record.id))continue;
+   const successor=jobs[record.id];
+   if(successor?.status==='uploaded'&&successor.cloudStatus!==2&&(successor.cloudStatus===0||successor.audioVerifiedAt&&successor.audioVerifiedBytes)){
+    const source=availability.get(record.recoveredFrom)||{};source.recoveredBy=record.id;availability.set(record.recoveredFrom,source);
+   }
+  }
+ }
+ function retryBlockedReason(j){
+  if(isSuppressed(j.id)||isDeleted(j.id))return '该录音已删除或删除结果待核对';
+  if(j.stage==='creating'||j.failureCode==='UPLOAD_CREATE_UNCONFIRMED')return CREATE_UNCONFIRMED;
+  if(availability.get(j.id)?.recoveredBy)return '这条录音已通过恢复记录上传成功，无需再次上传';
+  if(j.status==='resolved')return '该录音已标记为已处理';
+  if(j.splitPlan){
+   const uncertain=(j.splitParts||[]).find(part=>part.failureCode==='UPLOAD_CREATE_UNCONFIRMED');
+   if(uncertain)return '某段创建结果未确认，请先核对听悟记录，避免重复上传';
+   if(j.splitRetryBlockedReason)return j.splitRetryBlockedReason;
+   if(['SPLIT_INVALID_PLAN','SPLIT_INVALID_FOLDER','SPLIT_INVALID_PART','SPLIT_CLOUD_MISMATCH','SPLIT_TRANSCRIPT_INVALID','SPLIT_TRANSCRIPT_EMPTY','SPLIT_TRANSCRIPT_TIMING','SPLIT_UNVERIFIED','SPLIT_MISSING_UPLOAD'].includes(j.failureCode))return '分段音频或转写信息需要核对，暂不能安全重试，请保留原录音';
+  }
+  if(!['retrying','attention','waiting_connection'].includes(j.status))return cloudState(j.cloudStatus)==='processing'?'听悟正在处理这条录音，请等待完成':'这条录音目前无需重试';
+  const local=availability.get(j.id);
+  if(!local)return '找不到已保存的本机录音，无法重新上传';
+  if(local?.active)return '这条录音仍在录制或状态未确认，请先结束录音';
+  if(local&&!local.saved)return '录音尚未保存，不能重新上传';
+  if(j.audioRemovedAt||local&&!local.exists)return '本机音频已不可用，无法重新上传';
+  return null;
+ }
+ function publicJob(j){const blocked=retryBlockedReason(j);return {audioRemovedAt:j.audioRemovedAt||null,audioCleanupError:j.audioCleanupError||null,deletionWarning:deletionWarning(j.id),id:j.id,startedAt:j.startedAt,status:j.status,progress:j.progress,error:j.error,connectionReason:j.connectionReason||null,needsSplit:j.needsSplit===true,failureCode:j.failureCode||null,durationSeconds:j.durationSeconds,interrupted:j.interrupted,transId:j.transId,url:j.transId?`https://tingwu.aliyun.com/doc/transcripts/${j.transId}`:null,resolvedAt:j.resolvedAt||null,resolvedTransIds:j.resolvedTransIds||[],splitCount:j.splitCount||0,splitParts:(j.splitParts||[]).map(part=>({...part})),recoveredBy:availability.get(j.id)?.recoveredBy||null,cloudStatus:Number.isInteger(j.cloudStatus)?j.cloudStatus:null,cloudState:cloudState(j.cloudStatus),canRetry:blocked===null,retryBlockedReason:blocked,attemptNumber:j.attemptNumber||1,previousTransIds:[...(j.previousTransIds||[])],taskId:j.taskId||'local-'+j.id};}
+ async function status({includeAll=false}={}){
+  await init();await refreshAvailability();const visible=Object.values(jobs).filter(j=>!isDeleted(j.id));
   const recent=visible.filter(j=>FINISHED_STATUSES.has(j.status)).sort((a,b)=>b.startedAt-a.startedAt).slice(0,30);
   const shown=[...visible.filter(j=>!FINISHED_STATUSES.has(j.status)),...recent].sort((a,b)=>b.startedAt-a.startedAt);
-  return {busy,pendingCount:visible.filter(pendingJob).length,attentionCount:visible.filter(j=>j.status==='attention'&&!isSuppressed(j.id)).length,jobs:shown.map(publicJob)};
+  return {busy,pendingCount:visible.filter(pendingJob).length,attentionCount:visible.filter(j=>j.status==='attention'&&!isSuppressed(j.id)).length,jobs:shown.map(publicJob),...(includeAll?{allJobs:visible.map(publicJob)}:{})};
+ }
+ function applyCloud(record){
+  if(!record||!Number.isInteger(record.status)||![0,1,2].includes(record.status))return false;
+  const job=Object.values(jobs).find(j=>j.transId===record.transId);if(!job||job.status==='resolved'||job.splitPlan||job.stage!=='done'&&!(job.stage===undefined&&job.status==='uploaded'))return false;
+  const before=JSON.stringify([job.cloudStatus,job.status,job.failureCode,job.error]);
+  job.stage='done';job.cloudStatus=record.status;job.cloudCheckedAt=now();
+  if(record.status===2){
+   Object.assign(job,{status:'attention',failureCode:'CLOUD_PROCESSING_FAILED',error:CLOUD_FAILED});delete job.nextAttemptAt;
+  }else if(job.failureCode==='CLOUD_PROCESSING_FAILED'){
+   job.status='uploaded';delete job.failureCode;delete job.error;
+  }
+  return before!==JSON.stringify([job.cloudStatus,job.status,job.failureCode,job.error]);
+ }
+ async function reconcileCloud(records){
+  await init();let changed=false;for(const record of records||[])if(applyCloud(record))changed=true;
+  if(changed)await save();return {changed};
  }
  async function processOne(job){
   const record=(await recorder.records()).find(r=>r.id===job.id&&['saved','interrupted'].includes(r.status));
@@ -112,8 +168,8 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
    // Check login/network before creating any remote recording.
    await request({action:'getTransList',version:'1.0',pageNo:1,pageSize:1,filter:{status:[0]}});
    // Persist before the remote mutation. An ambiguous timeout never creates again silently.
-   job.stage='creating';await save();
-   const response=await request(uploadBody(record,wav.bytes));
+   job.taskId||='local-'+record.id;job.attemptNumber||=1;job.stage='creating';await save();
+   const response=await request(uploadBody(record,wav.bytes,job.taskId));
    if(!response.data?.transId||!response.data?.getLink)throw Error('听悟没有返回上传任务，音频仍在本机');
    job.ticket={transId:response.data.transId,getLink:response.data.getLink,sts:response.data.sts};job.transId=response.data.transId;job.stage='upload';await save();
   }
@@ -129,7 +185,7 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
   }
   if(job.stage==='notify'){
    await request({action:'syncPutLink',version:'1.0',fileLink:job.ticket.getLink,fileSize:wav.bytes,transId:job.transId,duration:Math.floor(wav.durationSeconds)});
-   job.stage='done';job.status='uploaded';job.uploadedAt=now();
+   job.stage='done';job.status='uploaded';job.uploadedAt=now();delete job.cloudStatus;delete job.cloudCheckedAt;
    for(const key of ['ticket','checkpoint','error','diagnostic','connectionReason','failureCode','needsSplit','nextAttemptAt'])delete job[key];
    await save();
    await log('录音已上传听悟，核对云端音频后自动清理本机临时文件');
@@ -142,19 +198,29 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
   if(!job)return;
   try{
    const result=await withAudioCleanup(job.id,()=>clearAudio({dir,job,recorder,request,persistEvidence:async evidence=>{Object.assign(job,evidence);await save();}}));
-   job.audioRemovedAt=result.audioRemovedAt;delete job.audioCleanupError;delete job.audioCleanupNextAt;await save();
+   job.audioRemovedAt=result.audioRemovedAt;job.cloudStatus=0;job.cloudCheckedAt=now();delete job.audioCleanupError;delete job.audioCleanupNextAt;await save();
    await log('录音已存入听悟，已清理本机临时音频');
   }catch(e){
+   if(e.cloudRecord)applyCloud(e.cloudRecord);
    job.audioCleanupError=/^(听悟|云端|录音|本机|临时|正在)/.test(e.message||'')?e.message:'云端核对或本机清理尚未完成，临时录音保留';
    job.audioCleanupNextAt=now()+60000;await save();
   }
+ }
+ async function monitorCloudOne(){
+  // Split children keep their established group verification; the top-level
+  // app explicitly opts in when it disables audio cleanup.
+  if(!monitorCloud||autoCleanup)return;
+  const job=Object.values(jobs).filter(j=>j.status==='uploaded'&&j.stage==='done'&&j.transId&&!j.audioRemovedAt&&!isSuppressed(j.id)&&(!j.cloudCheckNextAt||now()>=j.cloudCheckNextAt)).sort((a,b)=>(a.cloudCheckedAt||0)-(b.cloudCheckedAt||0))[0];
+  if(!job)return;job.cloudCheckNextAt=now()+30000;
+  try{applyCloud((await request({action:'getTransResult',version:'1.0',transId:job.transId})).data);}catch{/* A read failure never creates another upload. */}
+  await save();
  }
  async function tick(){
   if(busy)return;busy=true;
   try{
    await discover();if(!canUpload())return;
    const job=Object.values(jobs).filter(j=>pendingJob(j)&&(!j.nextAttemptAt||now()>=j.nextAttemptAt)).sort((a,b)=>(a.lastAttemptAt||0)-(b.lastAttemptAt||0)||(a.startedAt||0)-(b.startedAt||0))[0];
-   if(!job){await cleanupOne();return;}
+   if(!job){await monitorCloudOne();await cleanupOne();return;}
    const previous={status:job.status,error:job.error,connectionReason:job.connectionReason,failureCode:job.failureCode};
    job.status='uploading';job.attempts=(job.attempts||0)+1;job.lastAttemptAt=now();delete job.error;await save();
    try{await processOne(job);}catch(error){
@@ -187,19 +253,68 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
    }
   }finally{busy=false;}
  }
- async function retry(id){
-  await init();if(isSuppressed(id))throw Error('该录音已删除或删除结果待核对，不能重新上传');if(busy)throw Error('正在上传，请稍候');const job=jobs[id];if(!job||['uploaded','completed'].includes(job.status))throw Error('没有待重试的录音');
-  if(job.status==='resolved')throw Error('该录音已标记为已处理，不会重复上传');
-  if(job.stage==='creating'||job.failureCode==='UPLOAD_CREATE_UNCONFIRMED')throw Error(CREATE_UNCONFIRMED);
-  const failure=sizeFailure(job,splitOptions);
-  if(!job.splitPlan&&(job.needsSplit||failure)){
-   if(!autoSplit||job.ticket||job.stage!=='pending')throw Error(failure?.message||'本地音频需要先分段，已保留原文件，不会重复尝试整段上传');
-   job.status='waiting';job.nextAttemptAt=0;for(const key of ['needsSplit','failureCode','error','diagnostic'])delete job[key];await save();
-   return {message:'已排队自动分段上传，原录音保留'};
-  }
-  // Expired credentials cannot safely be replaced with a new remote recording.
-  if(job.ticket?.sts?.expiration&&Date.parse(job.ticket.sts.expiration)<=now())throw Error('上传凭证已过期，请从本地音频下载文件后在听悟手动上传，避免重复创建记录');
-  job.status='waiting';job.nextAttemptAt=0;await save();return {message:'已排队重试，本地音频保留'};
+ async function retry(id,{verifyCloud=false}={}){
+  await init();if(busy)throw Error('正在上传，请稍候');busy=true;
+  try{
+   if(isSuppressed(id)||isDeleted(id))throw Error('该录音已删除或删除结果待核对，不能重新上传');
+   const job=Object.hasOwn(jobs,id)?jobs[id]:null;if(!job||job.status==='completed')throw Error('没有待重试的录音');
+   if(job.status==='resolved')throw Error('该录音已标记为已处理，不会重复上传');
+   if(job.stage==='creating'||job.failureCode==='UPLOAD_CREATE_UNCONFIRMED')throw Error(CREATE_UNCONFIRMED);
+   const knownFailure=sizeFailure(job,splitOptions);
+   if(!job.splitPlan&&(job.needsSplit||knownFailure)&&(!autoSplit||job.ticket||job.stage!=='pending'))throw Error(knownFailure?.message||'本地音频需要先分段，已保留原文件');
+   await refreshAvailability();
+   const local=availability.get(id);
+   if(local?.recoveredBy)return {message:'这条录音已通过恢复记录上传成功，无需再次上传',recoveredBy:local.recoveredBy};
+   if(local?.active)throw Error('这条录音仍在录制或状态未确认，请先结束录音');
+   if(!local?.saved||!local.exists||job.audioRemovedAt)throw Error('找不到可重新上传的已保存本机音频');
+   const wav=await inspectWav(local.file);
+   if(job.splitPlan){
+    const blocked=retryBlockedReason(job);if(blocked)throw Error(blocked);
+    let group=groups.get(job.id);
+    if(!group){const record=(await recorder.records()).find(r=>r.id===job.id);group=createSplitGroup({dir,job,record,persist:save,createQueue:createLocalUploads,request,makeClient,probeAudio,now,splitOptions,canContinue:()=>!isSuppressed(job.id)&&!isDeleted(job.id)});groups.set(job.id,group);}
+    return await group.retry();
+   }
+   const failure=sizeFailure({...job,durationSeconds:wav.durationSeconds,fileSize:wav.bytes},splitOptions);
+   if(!job.splitPlan&&(job.needsSplit||failure)){
+    if(!autoSplit||job.ticket||job.stage!=='pending')throw Error(failure?.message||'本地音频需要先分段，已保留原文件，不会重复尝试整段上传');
+    job.status='waiting';job.nextAttemptAt=0;for(const key of ['needsSplit','failureCode','error','diagnostic'])delete job[key];await save();
+    return {message:'已排队自动分段上传，原录音保留'};
+   }
+   const expired=job.stage==='upload'&&(job.ticket?.sts?.expiration&&Date.parse(job.ticket.sts.expiration)<=now()||job.failureCode==='SecurityTokenExpired');
+   let replace=job.failureCode==='CLOUD_PROCESSING_FAILED'||job.cloudStatus===2;
+   const needsRemoteCheck=verifyCloud||replace||expired||job.status==='uploaded';
+   if(job.transId&&!job.splitPlan&&needsRemoteCheck){
+    const cloud=(await request({action:'getTransResult',version:'1.0',transId:job.transId})).data;
+    if(!cloud||cloud.transId!==job.transId)throw Error('听悟尚未确认这次上传的状态，保留原任务，暂不新建上传');
+    const taskId=job.taskId||'local-'+job.id;
+    if(cloud.taskId!==taskId)throw Error('听悟任务编号与原上传不一致，已保留本机音频和原上传任务');
+    if(![0,1,2].includes(cloud.status))throw Error('听悟尚未确认这次上传可安全重试，保留原任务，暂不新建上传');
+    const completeMetadata=cloud.fileSize===wav.bytes&&Number.isFinite(cloud.duration)&&Math.abs(cloud.duration-Math.floor(wav.durationSeconds))<=1;
+    if(cloud.status===0||cloud.status===1){
+     if(completeMetadata){
+      job.stage='done';job.status='uploaded';job.progress=1;job.cloudStatus=cloud.status;job.cloudCheckedAt=now();
+      for(const key of ['ticket','checkpoint','error','diagnostic','connectionReason','failureCode','nextAttemptAt'])delete job[key];await save();
+      return {message:cloud.status===0?'这条录音已在听悟处理完成，无需重复上传':'听悟正在处理这条录音，已保留本机音频，请等待完成'};
+     }
+     if(cloud.status===0||!expired)throw Error('听悟录音信息尚未完整确认，已保留本机音频和原上传任务');
+    }
+    if(cloud.status===2){replace=true;job.cloudStatus=2;}
+    else if(replace)throw Error('听悟尚未确认处理失败，保留原任务，暂不新建上传');
+    // Before notify, an expired, known ticket can only refer to this old
+    // unfinished attempt. The explicit retry authorizes its replacement.
+    if(expired)replace=true;
+   }else if((expired||replace)&&!job.splitPlan)throw Error('原上传任务编号未确认，不能新建上传');
+   if(replace){
+    if(job.splitPlan)throw Error('分段上传请保留原分段任务进行核对');
+    const previous={transId:job.transId,taskId:job.taskId||'local-'+job.id,attemptNumber:job.attemptNumber||1,stage:job.stage,cloudStatus:job.cloudStatus??null,replacedAt:now()};
+    job.previousAttempts=[...(job.previousAttempts||[]),previous];
+    job.previousTransIds=[...new Set([...(job.previousTransIds||[]),job.transId])];
+    job.attemptNumber=(job.attemptNumber||1)+1;job.taskId='local-'+randomUUID();job.stage='pending';job.progress=0;job.attempts=0;
+    for(const key of ['transId','ticket','checkpoint','uploadedAt','cloudStatus','cloudCheckedAt','cloudCheckNextAt','audioVerifiedAt','audioVerifiedBytes','audioCleanupError','audioCleanupNextAt','diagnostic','failureCode','needsSplit','connectionReason','error'])delete job[key];
+   }else if(job.status==='uploaded')throw Error('没有需要重试的上传任务');
+   job.status='waiting';job.nextAttemptAt=0;await save();
+   return {message:replace?'已使用原录音排队重新上传，本机录音和笔记保留':'已排队重试，本地音频保留'};
+  }finally{busy=false;}
  }
  async function resolve(id,{transIds=[]}={}){
   await init();
@@ -216,5 +331,5 @@ export function createLocalUploads({dir,recorder,request=requestTingwu,makeClien
   await save();
   return {message:'已标记为已处理，不再提醒，也不会重复上传'};
  }
- return {tick,status,discover,retry,resolve,deletionTarget:async id=>{await init();const j=jobs[id];return j?{status:j.status,stage:j.stage,transId:j.transId}:null;},forLocal:async id=>{await init();return jobs[id]?publicJob(jobs[id]):null;},localIdFor:async transId=>{await init();return Object.values(jobs).find(j=>j.transId===transId)?.id||null;},get busy(){return busy;},get pending(){return Object.values(jobs).some(pendingJob);}};
+ return {tick,status,discover,retry,resolve,reconcileCloud,deletionTarget:async id=>{await init();const j=jobs[id];return j?{status:j.status,stage:j.stage,transId:j.transId}:null;},forLocal:async id=>{await init();return jobs[id]?publicJob(jobs[id]):null;},localIdFor:async transId=>{await init();return Object.values(jobs).find(j=>j.transId===transId)?.id||null;},get busy(){return busy;},get pending(){return Object.values(jobs).some(pendingJob);}};
 }

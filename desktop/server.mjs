@@ -2,6 +2,7 @@ import http from 'node:http';
 import {fileURLToPath} from 'node:url';
 import {createReadStream} from 'node:fs';
 import {createLocalRecorder} from './local-recorder.mjs';
+import {createRecorderUpgrade,preferredRecorderApp} from './recorder-upgrade.mjs';
 import {createLocalUploads} from './local-uploads.mjs';
 import {createClassroom} from './classroom.mjs';
 import {createNoteSync} from './note-sync.mjs';
@@ -12,8 +13,9 @@ import {initializeBackgroundSession} from './background-session-init.mjs';
 import {createRecordingDeletion} from './recording-deletion.mjs';
 import {spawn} from 'node:child_process';
 import {DEFAULT_NAMING,reconcileSavedRecordings,prepareTitle,canAutoApply,applyTitle,validateCandidate,savedURL} from './naming.mjs';
-import {listSavedRecordings,setBackgroundSession} from './tingwu-api.mjs';
+import {listLibraryRecordings,setBackgroundSession} from './tingwu-api.mjs';
 import {createRecordingLibrary} from './recording-library.mjs';
+import {buildRecordingRows} from './recording-library-view.mjs';
 import {readRecordingDetail,withLocalNotes} from './recording-detail.mjs';
 import {createRecordingDetails} from './recording-details-store.mjs';
 import {recordingHasPriority,dailyRuns,keepDisplayAwake,SCHEDULE_POLL_MS} from './scheduler.mjs';
@@ -46,10 +48,13 @@ if(localEnabled)await mkdir(localDir,{recursive:true,mode:0o700});
 const cloudSession=preview?null:await initializeBackgroundSession({dir:path.join(data,'background-session'),executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
 if(cloudSession)setBackgroundSession(cloudSession);
 let sessionSwitchPending=false;
-const recorder=createLocalRecorder({dir:localDir,app:process.env.TINGWU_LOCAL_RECORDER_APP||path.join(root,'native/听课搭子录音.app'),enabled:localEnabled});
+const legacyRecorderApp=process.env.TINGWU_LOCAL_RECORDER_APP||path.join(root,'native/听课搭子录音.app');
+const recorderApp=localEnabled?await preferredRecorderApp({dir:localDir,nativeRoot:path.join(root,'native'),legacyApp:legacyRecorderApp}):legacyRecorderApp;
+const recorder=createLocalRecorder({dir:localDir,app:recorderApp,enabled:localEnabled});
+const recorderUpgrade=createRecorderUpgrade({dir:localDir,nativeRoot:path.join(root,'native'),legacyApp:legacyRecorderApp,recorder});
 const classroom=createClassroom({dir:path.join(localDir,'Classrooms'),recorder,executable:path.join(root,'native/tingwu-live-transcriber'),enabled:localEnabled});
 let deletions;
-const uploads=createLocalUploads({dir:localDir,recorder,log,withAudioCleanup:classroom.withAudioCleanup,isSuppressed:id=>deletions?.suppressed(id),isDeleted:id=>deletions?.deleted(id),deletionWarning:id=>deletions?.warning(id),canUpload:()=>!sessionSwitchPending&&!cloudSession?.loginInProgress&&!busy&&!ticking&&!namingBusy&&!library.busy&&!details.busy&&!recordingHasPriority(state.settings,state.completed),onUploaded:async()=>{await library.refresh();}});
+const uploads=createLocalUploads({dir:localDir,recorder,log,monitorCloud:true,withAudioCleanup:classroom.withAudioCleanup,isSuppressed:id=>deletions?.suppressed(id),isDeleted:id=>deletions?.deleted(id),deletionWarning:id=>deletions?.warning(id),canUpload:()=>!sessionSwitchPending&&!cloudSession?.loginInProgress&&!busy&&!ticking&&!namingBusy&&!library.busy&&!details.busy&&!recordingHasPriority(state.settings,state.completed),onUploaded:async()=>{await library.refresh();}});
 deletions=await createRecordingDeletion({dir:localDir,recorder,uploads});
 state.library.records=deletions.cachedRecords(state.library.records,state.library.updatedAt);
 const namingAllowed=job=>!deletions.suppressed(null,job.url?.split('/').filter(Boolean).at(-1));
@@ -57,7 +62,7 @@ state.naming.jobs=state.naming.jobs.filter(namingAllowed);
 let namingBusy=false;
 let writeQueue=Promise.resolve();
 function save(){const snapshot=JSON.stringify(state,null,2);writeQueue=writeQueue.catch(()=>{}).then(async()=>{await writeFile(stateFile+'.tmp',snapshot,{mode:0o600});await rename(stateFile+'.tmp',stateFile);});return writeQueue;}
-const library=createRecordingLibrary({read:async()=>deletions.records(await listSavedRecordings()),get:()=>state.library,set:value=>state.library=value,save});
+const library=createRecordingLibrary({read:async()=>{const records=await listLibraryRecordings();await uploads.reconcileCloud(records);return deletions.records(records);},get:()=>state.library,set:value=>state.library=value,save});
 const details=createRecordingDetails({dir:path.join(data,'recording-details'),read:readRecordingDetail,canRead:()=>!sessionSwitchPending&&!cloudSession?.loginInProgress&&!busy&&!ticking&&!namingBusy&&!library.busy&&!recordingHasPriority(state.settings,state.completed)});
 async function log(message,level='info'){state.logs=[{time:Date.now(),message,level},...(state.logs||[])].slice(0,80);await save();}
 const noteSync=createNoteSync({dir:localDir,classroom,uploads,isSuppressed:id=>deletions.suppressed(id),canSync:()=>!sessionSwitchPending&&!cloudSession?.loginInProgress&&!busy&&!ticking&&!namingBusy&&!library.busy&&!details.busy&&!uploads.busy&&!recordingHasPriority(state.settings,state.completed)});
@@ -96,10 +101,14 @@ async function check(){
 async function startRecording(attemptId=null,deadline=Infinity){
  if(busy)throw Error('正在处理录音任务，请稍候');
  busy=true;
- try{const result=await recorder.start(attemptId,deadline);await log(result.message);return result;}
+ try{await recorderUpgrade.maybeApply({force:true});const result=await recorder.start(attemptId,deadline);await log(result.message);return result;}
  finally{busy=false;}
 }
-async function verifyScheduledRecording(){return recorder.health();}
+async function verifyScheduledRecording({recordId}={}){return recorder.health(recordId);}
+async function recoverScheduledRecording({attemptId,recordId,deadline}){
+ if(busy)throw Error('正在处理录音任务，请稍候');busy=true;
+ try{return await recorder.recover(attemptId,recordId,deadline);}finally{busy=false;}
+}
 async function finishRecording(id,automatic=false){
  return finishLocalRecording({id,automatic,recorder,state,save,uploads,log});
 }
@@ -126,8 +135,8 @@ async function tick(){
  try{
   await runScheduleCycle({state,save,start:startRecording,remind:reminder,log,
    cancelled:()=>!state.settings.enabled || stopping,
-   verifyRecording:verifyScheduledRecording,
-   preflight:()=>recorder.preflight(),
+   verifyRecording:verifyScheduledRecording,recoverRecording:recoverScheduledRecording,
+   preflight:async()=>{await recorderUpgrade.maybeApply({force:true});return recorder.preflight();},
    notice:async(message,urgent)=>{await notify(urgent?'听课搭子：录音尚未确认':'听课搭子：自动录音需要检查',message);}
   });
  }catch(e){console.error(e.message);}finally{ticking=false;runtime.tickFinishedAt=Date.now();}
@@ -171,7 +180,12 @@ const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,origin);
   if(req.method==='GET' && url.pathname==='/api/status'){
    const localStatus=await recorder.status(),active=localStatus.recording&&!localStatus.stale?localStatus.active:null;
-   return respond(res,200,{...state,busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,autoStopControls:automaticStopControls(state,active),version:'0.19.2',cloudSession:await cloudSessionStatus(),local:{...localStatus,uploads:await uploads.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
+   const [uploadIndex,localRecords]=await Promise.all([uploads.status({includeAll:true}),recorder.records()]);
+   const {allJobs,...uploadStatus}=uploadIndex;
+   const audioIds=new Set();
+   await Promise.all(localRecords.filter(r=>['saved','interrupted'].includes(r.status)&&!r.audioRemovedAt).map(async r=>{try{const info=await stat(r.file);if(info.isFile()&&info.size>44)audioIds.add(r.id);}catch{}}));
+   const records=buildRecordingRows({records:state.library.records,localRecords,jobs:allJobs||uploadStatus.jobs,audioIds,suppressed:deletions.suppressed,deleted:deletions.deleted});
+   return respond(res,200,{...state,library:{...state.library,records},busy,keepAwake:!!awakeProcess,keepDisplayAwake:!!displayProcess,next:nextEvent(state.settings),autoStopTimes:AUTO_STOP_TIMES,autoStopControls:automaticStopControls(state,active),version:'0.21.3',cloudSession:await cloudSessionStatus(),local:{...localStatus,uploads:uploadStatus,upgrade:await recorderUpgrade.status()},runtime:{...runtime,busy,ticking,autoStopBusy,namingBusy,libraryBusy:library.busy,detailBusy:details.busy},sessions:dailyRuns(state.settings,state),mode:'desktop',preview});
   }
   if(req.method==='GET' && /^\/api\/local-audio\/[a-zA-Z0-9-]{1,80}$/.test(url.pathname)){
    if(url.searchParams.get('token')!==token)return respond(res,403,{error:'下载权限无效，请刷新页面'});
@@ -227,10 +241,11 @@ const server=http.createServer(async(req,res)=>{
      try{await save();}finally{busy=false;}
     }
    }
-   if(['/api/classroom','/api/classroom-notes','/api/classroom-sync','/api/local-retry','/api/local-resolve'].includes(url.pathname)&&(deletions.busy||deletions.suppressed(body.id)))throw Error('这条录音已删除或正在核对删除结果，请返回录音列表');
+   if(['/api/classroom','/api/classroom-notes','/api/classroom-sync','/api/classroom-note-target','/api/local-retry','/api/local-resolve'].includes(url.pathname)&&(deletions.busy||deletions.suppressed(body.id)))throw Error('这条录音已删除或正在核对删除结果，请返回录音列表');
    if(url.pathname==='/api/classroom'){const result=await classroom.get(body.id);result.noteSync=await noteSync.status(body.id);return respond(res,200,{ok:true,result});}
    if(url.pathname==='/api/classroom-notes'){const result=await classroom.saveNotes(body.id,body);result.noteSync=await noteSync.queue(body.id);return respond(res,200,{ok:true,result});}
    if(url.pathname==='/api/classroom-sync'){await classroom.notes(body.id);return respond(res,200,{ok:true,result:await noteSync.retry(body.id,{merge:body.merge===true})});}
+   if(url.pathname==='/api/classroom-note-target')return respond(res,200,{ok:true,result:await noteSync.bindSplitTarget(body.id,body.transId)});
    // Stopping is always available, even while naming/upload/schedule checks run.
    if(url.pathname==='/api/local-stop'){
     return respond(res,200,{ok:true,result:await finishRecording(body.id)});
@@ -245,7 +260,8 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/recording-detail'){
     const record=state.library.records.find(r=>r.transId===body.transId);
     if(!record)return respond(res,404,{error:'录音不在已同步的列表中，请先刷新列表'});
-    const result=await details.get(record,{refresh:body.refresh===true,poll:body.poll===true}),localId=await uploads.localIdFor(record.transId);
+    if(record.status!==0)return respond(res,409,{error:'听悟尚未处理完成，请先查看本机文字与笔记，或重试上传'});
+    const result=await details.get(record,{refresh:body.refresh===true,poll:body.poll===true}),localId=await uploads.localIdFor(record.transId)||await noteSync.localIdFor(record.transId);
     if(result.detail&&localId&&!deletions.suppressed(localId))result.detail={...withLocalNotes(result.detail,await classroom.notes(localId),await noteSync.syncedText(localId)),localRecordId:localId};
     return respond(res,200,{ok:true,result});
    }
@@ -318,7 +334,17 @@ if(!preview)setTimeout(tick,500);
 if(!preview){setTimeout(monitorNaming,1500);setInterval(monitorNaming,15000);}
 // On startup or wake, retry an unconfirmed session only inside its weekday class window.
 
-if(localEnabled){recorder.ensure().catch(e=>log(e.message,'warning'));setTimeout(()=>uploads.tick().catch(()=>{}),4000);setInterval(()=>uploads.tick().catch(()=>{}),10000);}
+// Run note sync after the upload lock is released. Independent timers one
+// second apart can repeatedly defer every note attempt during upload checks.
+let backgroundSyncBusy=false;
+async function syncLocalLibrary(){
+ if(backgroundSyncBusy)return;
+ backgroundSyncBusy=true;
+ try{
+  await uploads.tick().catch(e=>log('上传检查暂未完成：'+e.message,'warning').catch(()=>{}));
+  await noteSync.tick().catch(e=>log('笔记同步检查暂未完成：'+e.message,'warning').catch(()=>{}));
+  if(!busy&&!ticking&&!namingBusy)await recorderUpgrade.maybeApply();
+ }finally{backgroundSyncBusy=false;}
+}
+if(localEnabled){recorder.ensure().catch(e=>log(e.message,'warning'));setTimeout(syncLocalLibrary,4000);setInterval(syncLocalLibrary,10000);}
 if(localEnabled){setTimeout(()=>classroom.monitor().catch(()=>{}),2000);setInterval(()=>classroom.monitor().catch(()=>{}),4000);}
-
-if(localEnabled){setTimeout(()=>noteSync.tick().catch(()=>{}),5000);setInterval(()=>noteSync.tick().catch(()=>{}),10000);}

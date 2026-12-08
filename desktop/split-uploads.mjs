@@ -44,8 +44,9 @@ export function createSplitGroup({dir,job,record,persist,createQueue,request,mak
   const state=await (await childQueue()).status();
   job.splitParts=job.splitPlan.parts.map(part=>{
    const child=state.jobs.find(value=>value.id===part.id);
-   return {id:part.id,index:part.index,status:child?.status||'waiting',progress:child?.progress||0,transId:child?.transId||null,url:child?.url||null,durationSeconds:part.durationSeconds,transcriptionStatus:part.transcriptionStatus||'pending'};
+   return {id:part.id,index:part.index,status:child?.status||'waiting',progress:child?.progress||0,transId:child?.transId||null,url:child?.url||null,durationSeconds:part.durationSeconds,transcriptionStatus:part.transcriptionStatus||'pending',taskId:child?.taskId||'local-'+part.id,cloudStatus:child?.cloudStatus??null,cloudState:child?.cloudState||'unconfirmed',failureCode:child?.failureCode||null,canRetry:child?.canRetry===true,retryBlockedReason:child?.retryBlockedReason||null,previousTransIds:[...(child?.previousTransIds||[])]};
   });
+  job.previousTransIds=[...new Set([...(job.previousTransIds||[]),...job.splitParts.flatMap(part=>part.previousTransIds)])];
   job.progress=job.splitParts.reduce((sum,part)=>sum+part.progress,0)/job.splitParts.length;
   return state;
  }
@@ -100,9 +101,12 @@ export function createSplitGroup({dir,job,record,persist,createQueue,request,mak
    check();const child=state.jobs.find(value=>value.id===part.id);
    if(!child?.transId||child.status!=='uploaded')throw attention('分段上传记录不完整，原录音已保留','SPLIT_MISSING_UPLOAD');
    const cloud=(await request({action:'getTransResult',version:'1.0',transId:child.transId})).data;
-   if(!cloud||cloud.transId!==child.transId||cloud.taskId!=='local-'+part.id||cloud.fileSize!==part.fileSize||!Number.isFinite(cloud.duration)||Math.abs(cloud.duration-Math.floor(part.durationSeconds))>1)throw attention('听悟分段音频信息不一致，原录音和临时分片均已保留','SPLIT_CLOUD_MISMATCH');
+   if(!cloud||cloud.transId!==child.transId||cloud.taskId!==(child.taskId||'local-'+part.id))throw attention('听悟分段音频信息不一致，原录音和临时分片均已保留','SPLIT_CLOUD_MISMATCH');
+   await (await childQueue()).reconcileCloud([cloud]);
    if(cloud.status===1){part.transcriptionStatus='processing';waiting=true;continue;}
-   if(cloud.status!==0)throw attention('听悟分段转写尚未成功，请在听悟核对，原录音已保留','SPLIT_TRANSCRIPTION_FAILED');
+   if(cloud.status===2){part.transcriptionStatus='failed';await mirror();await persist();throw attention('听悟分段转写失败，原录音和成功片段均已保留，可重试失败片段','SPLIT_TRANSCRIPTION_FAILED');}
+   if(cloud.status!==0){job.splitRetryBlockedReason='听悟分段状态尚未确认，请先核对原记录，暂不能安全重试';await persist();throw attention('听悟分段转写尚未成功，请在听悟核对，原录音已保留','SPLIT_TRANSCRIPTION_FAILED');}
+   if(cloud.fileSize!==part.fileSize||!Number.isFinite(cloud.duration)||Math.abs(cloud.duration-Math.floor(part.durationSeconds))>1)throw attention('听悟分段音频信息不一致，原录音和临时分片均已保留','SPLIT_CLOUD_MISMATCH');
    let paragraphs;try{paragraphs=parseTranscript(cloud);}catch{throw attention('听悟尚未返回可读取的分段转写，原录音已保留','SPLIT_TRANSCRIPT_INVALID');}
    if(!paragraphs.length||!paragraphs.some(p=>p.text.trim()))throw attention('分段转写没有正文，请核对是否为静音，原录音已保留','SPLIT_TRANSCRIPT_EMPTY');
    const ends=paragraphs.map(p=>p.end).filter(value=>Number.isFinite(value));
@@ -137,7 +141,47 @@ export function createSplitGroup({dir,job,record,persist,createQueue,request,mak
   for(const key of ['error','failureCode','diagnostic','needsSplit','nextAttemptAt','audioCleanupError'])delete job[key];
   await mirror();await persist();
  }
- return {advance:async()=>{
+ async function retry(){
+  check();await prepareFolder();if(!job.splitPlan)throw attention('没有可重试的既有分段计划，原录音已保留','SPLIT_INVALID_PLAN');
+  const q=await childQueue(),state=await mirror(),targets=[];
+  async function blocked(message){job.splitRetryBlockedReason=message;await mirror();await persist();throw attention(message,'SPLIT_RETRY_UNSAFE');}
+  // Inspect the whole group before authorizing any replacement. A known good
+  // part is never queued again, and an uncertain create cannot be bypassed.
+  for(const part of job.splitPlan.parts){
+   const child=state.jobs.find(value=>value.id===part.id),target=await q.deletionTarget(part.id);
+   if(!child||!target)return blocked('分段上传任务缺失，请先核对原记录，暂不能安全重试');
+   if(target.stage==='creating'||child.failureCode==='UPLOAD_CREATE_UNCONFIRMED')return blocked('某段创建结果未确认，请先核对听悟记录，避免重复上传');
+   if(child.transId){
+    const cloud=(await request({action:'getTransResult',version:'1.0',transId:child.transId})).data;
+    if(!cloud||cloud.transId!==child.transId||cloud.taskId!==(child.taskId||'local-'+part.id))return blocked('听悟分段任务身份不一致，请先核对原记录，暂不能安全重试');
+    if(![0,1,2].includes(cloud.status))return blocked('听悟分段状态尚未确认，请先核对原记录，暂不能安全重试');
+    const complete=cloud.fileSize===part.fileSize&&Number.isFinite(cloud.duration)&&Math.abs(cloud.duration-Math.floor(part.durationSeconds))<=1;
+    if(cloud.status===0&&!complete)return blocked('听悟分段音频信息不一致，请先核对原记录，暂不能安全重试');
+    if(cloud.status===2){await q.reconcileCloud([cloud]);targets.push({part,child,verifyCloud:true});}
+    else if(child.status!=='uploaded'){
+     if(!complete&&target.stage!=='upload'&&target.stage!=='notify')return blocked('听悟分段信息尚未完整确认，暂不能安全重试');
+     targets.push({part,child,verifyCloud:complete});
+    }
+   }else{
+    if(target.stage!=='pending')return blocked('分段上传结果未确认，请先核对听悟记录，避免重复上传');
+    targets.push({part,child,verifyCloud:false});
+   }
+  }
+  for(const {part,child,verifyCloud} of targets){
+   check();
+   try{await ensurePCMPart({file:record.file,source:job.splitPlan.source,part,target:partPath(part)});}catch{return blocked('分段音频与原录音信息不一致，暂不能安全重试，请保留原录音');}
+   await q.retry(part.id,{verifyCloud});
+   const next=await q.forLocal(part.id);
+   for(const key of ['verifiedAt','verifiedBytes','textCharacters','lastTextEndSeconds','fragmentRemovedAt'])delete part[key];
+   if(next.taskId!==child.taskId)delete part.titleChecked;
+   part.transcriptionStatus='pending';
+  }
+  job.stage='split_upload';job.status='split_uploading';job.nextAttemptAt=0;
+  for(const key of ['error','failureCode','diagnostic','connectionReason','splitRetryBlockedReason'])delete job[key];
+  await mirror();await persist();
+  return {message:targets.length?'已按原分段计划排队重试失败片段，成功片段和原录音保留':'已保留成功片段，继续核对分段转写'};
+ }
+ return {retry,advance:async()=>{
   check();await prepareFolder();await plan();
   if(job.stage==='split_prepare')await materialize();
   if(job.stage==='split_upload'&&!await upload())return;

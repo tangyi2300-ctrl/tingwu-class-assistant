@@ -66,3 +66,12 @@ test('classroom cleanup waits for readers and retained transcript/notes still wo
  await atomicJSON(path.join(dir,id+'.transcript.json'),{phase:'complete',segments:[{text:'课堂文字'}]});await classroom.saveNotes(id,{text:'继续保留的笔记',revision:0});
  await classroom.withAudioCleanup(id,()=>clearUploadedAudio(f));const data=await classroom.get(id);assert.equal(data.notes.text,'继续保留的笔记');assert.equal(data.transcript.segments[0].text,'课堂文字');await classroom.saveNotes(id,{text:'清理后仍可编辑',revision:1});assert.equal(launches,0);
 });
+test('a cloud failure becomes an actionable upload state and keeps the original audio',async t=>{
+ const f=await fixture(t);f.cloud.status=2;await atomicJSON(path.join(f.dir,'uploads.json'),{[id]:f.job});
+ const q=createLocalUploads({dir:f.dir,recorder:f.recorder,request:f.request});await q.tick();const job=(await q.status()).jobs[0];
+ assert.equal(job.status,'attention');assert.equal(job.cloudState,'failed');assert.equal(job.failureCode,'CLOUD_PROCESSING_FAILED');assert.equal(job.canRetry,true);assert.deepEqual(await readFile(f.file),wav());
+});
+test('cleanup of a replacement verifies its durable task id rather than the original recording id',async t=>{
+ const f=await fixture(t);f.job.taskId='local-00000000-0000-4000-8000-000000000099';await assert.rejects(clearUploadedAudio(f));assert.deepEqual(await readFile(f.file),wav());
+ f.cloud.taskId=f.job.taskId;await clearUploadedAudio(f);await assert.rejects(stat(f.file),{code:'ENOENT'});assert.equal(f.proofs[0].cloudStatus,0);
+});

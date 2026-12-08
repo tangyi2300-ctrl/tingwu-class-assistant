@@ -31,10 +31,11 @@ export async function clearUploadedAudio({dir,job,recorder,request=requestTingwu
  if(before&&(!before.isFile()||before.isSymbolicLink()))throw Error('临时音频文件异常，已停止清理');
  const wav=before?await inspectWav(file):{bytes:job.audioVerifiedBytes,durationSeconds:job.durationSeconds};
  const response=await request({action:'getTransResult',version:'1.0',transId:job.transId}),cloud=response.data;
- if(!cloud||cloud.transId!==job.transId||cloud.taskId!=='local-'+job.id||cloud.status!==0||cloud.fileSize!==wav.bytes||!Number.isFinite(wav.durationSeconds)||wav.durationSeconds<=0||!Number.isFinite(cloud.duration)||Math.abs(cloud.duration-Math.floor(wav.durationSeconds))>1)throw Error('听悟音频尚未完整确认，临时录音继续保留');
+ if(cloud?.transId===job.transId&&[1,2].includes(cloud.status))throw Object.assign(Error(cloud.status===2?'听悟处理这条录音时出现异常，本机录音和笔记已保留，可重试上传':'听悟仍在处理这条录音，临时录音继续保留'),{code:cloud.status===2?'CLOUD_PROCESSING_FAILED':'CLOUD_PROCESSING',cloudRecord:{transId:cloud.transId,status:cloud.status}});
+ if(!cloud||cloud.transId!==job.transId||cloud.taskId!==(job.taskId||'local-'+job.id)||cloud.status!==0||cloud.fileSize!==wav.bytes||!Number.isFinite(wav.durationSeconds)||wav.durationSeconds<=0||!Number.isFinite(cloud.duration)||Math.abs(cloud.duration-Math.floor(wav.durationSeconds))>1)throw Error('听悟音频尚未完整确认，临时录音继续保留');
  await probe(cloud.playback);
  // Durable proof permits recovery if the service exits after unlink, before completion.
- await persistEvidence({audioVerifiedAt:now(),audioVerifiedBytes:wav.bytes,durationSeconds:wav.durationSeconds});
+ await persistEvidence({audioVerifiedAt:now(),audioVerifiedBytes:wav.bytes,durationSeconds:wav.durationSeconds,cloudStatus:0,cloudCheckedAt:now()});
  await protect();
  if(before){
   const after=await lstat(file);

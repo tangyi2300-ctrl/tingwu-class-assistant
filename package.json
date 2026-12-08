@@ -1,6 +1,6 @@
 {
   "name": "tingwu-class-assistant",
-  "version": "0.19.2",
+  "version": "0.21.3",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,7 +11,8 @@
     "test:background": "node tests/background-desktop.mjs",
     "test:local-ui": "node tests/local-desktop.mjs",
     "test:delete-ui": "node tests/deletion-desktop.mjs",
-    "test:classroom-ui": "node tests/classroom-desktop.mjs"
+    "test:classroom-ui": "node tests/classroom-desktop.mjs",
+    "test:failed-upload-ui": "node tests/failed-upload-desktop.mjs"
   },
   "devDependencies": {
     "playwright": "1.65.0"

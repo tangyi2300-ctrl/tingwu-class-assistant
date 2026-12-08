@@ -70,3 +70,23 @@ test('write endpoint rejects malformed ids, formats and unrelated tag mutations'
  const valid={action:'saveTransDocEdit',version:'1.0',transId:'class-1',content:root(p('笔记')),tag:{docEditFormat:'dingDoc',hasNote:true}};assert.match(validateRequest(valid),/saveTransDocEdit&transId=class-1$/);
  for(const bad of [{...valid,transId:'../other'},{...valid,content:null},{...valid,tag:{...valid.tag,showName:'overwrite'}},{...valid,baseVer:-1}])assert.throws(()=>validateRequest(bad));
 });
+test('an authorized replacement pauses the old binding, then syncs the same local notes into the new document',async t=>{
+ const f=await fixture(t);f.uploaded();const c=createNoteSync(f.args);await c.tick();const oldContent=f.content;
+ let upload={status:'waiting',previousTransIds:['cloud-1']};f.args.uploads.forLocal=async()=>upload;
+ f.local={...f.local,revision:2,text:'原笔记\n重传期间补充'};await c.queue('lesson');f.advance();await c.tick();
+ assert.equal(f.saves,1);assert.equal((await c.status('lesson')).status,'waiting');assert.equal((await c.status('lesson')).url,null);assert.equal(f.content,oldContent);
+ upload={status:'uploaded',transId:'cloud-2',previousTransIds:['cloud-1'],cloudState:'ready'};f.content=root(p('新记录原有笔记'));await c.tick();
+ assert.equal(f.saves,2);assert.equal((await c.status('lesson')).status,'synced');assert.equal(openNoteDocument(f.content).text,f.local.text);assert.ok(f.content.includes('新记录原有笔记'));
+ const raw=JSON.parse(await readFile(path.join(f.args.dir,'note-sync.json'),'utf8')).lesson;assert.equal(raw.transId,'cloud-2');assert.equal(raw.syncedRevision,2);assert.equal(raw.previousBindings[0].transId,'cloud-1');
+});
+test('a failed cloud upload pauses pending notes until the matching recording recovers',async t=>{
+ const f=await fixture(t);f.uploaded();const c=createNoteSync(f.args);await c.tick();let upload={status:'attention',transId:'cloud-1',cloudState:'failed'};f.args.uploads.forLocal=async()=>upload;
+ f.local={...f.local,revision:2,text:'失败期间继续记笔记'};await c.queue('lesson');f.advance();await c.tick();assert.equal(f.saves,1);assert.equal((await c.status('lesson')).status,'waiting');
+ upload={status:'uploaded',transId:'cloud-1',cloudState:'ready'};await c.tick();assert.equal(f.saves,2);assert.equal(openNoteDocument(f.content).text,f.local.text);assert.equal((await c.status('lesson')).status,'synced');
+});
+test('an unauthorized old binding stays unchanged while a later healthy note still syncs',async t=>{
+ const f=await fixture(t);f.uploaded();await createNoteSync(f.args).tick();f.content=root(p('其他记录原笔记'));
+ const requested=[];const original=f.args.request;
+ const c=createNoteSync({...f.args,classroom:{noteIds:async()=>['lesson','later'],notes:async id=>id==='lesson'?{...f.local,revision:2,text:'不能写到陌生记录'}:{revision:1,text:'后面的正常笔记'}},uploads:{forLocal:async id=>({status:'uploaded',transId:id==='lesson'?'unauthorized-cloud':'later-cloud'})},request:async body=>{requested.push(body.transId);return original(body);}});
+ await c.tick();const raw=JSON.parse(await readFile(path.join(f.args.dir,'note-sync.json'),'utf8'));assert.equal(raw.lesson.transId,'cloud-1');assert.equal(raw.lesson.status,'conflict');assert.equal(raw.later.status,'synced');assert.ok(requested.every(id=>id==='later-cloud'));assert.equal(openNoteDocument(f.content).text,'后面的正常笔记');
+});

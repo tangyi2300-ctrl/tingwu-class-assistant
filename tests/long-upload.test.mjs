@@ -141,6 +141,42 @@ async function fixture(t,{seconds=7,splitOptions=defaults}={}){
 const generated=f=>f.requests.filter(value=>value.action==='generatePutLink');
 const synced=f=>[...f.cloud.values()].filter(value=>value.synced);
 
+test('explicit split retry replaces only the failed part and retains the original plan, successful part and sample data',async t=>{
+ const f=await fixture(t);f.ready=true;let q=f.make();await f.step(q);let raw=await f.raw();const plan=raw[parentId].splitPlan,failedId=plan.parts[1].id,successId=plan.parts[0].id;
+ f.alterCloud=(cloud,remote)=>remote.id===failedId?{...cloud,status:2}:cloud;
+ await f.until(q,job=>job?.status==='attention');assert.equal(generated(f).length,2);assert.equal(f.uploads.length,2);
+ raw=await f.raw();const goodProof={verifiedAt:raw[parentId].splitPlan.parts[0].verifiedAt,titleChecked:raw[parentId].splitPlan.parts[0].titleChecked};assert.ok(goodProof.verifiedAt);assert.equal(goodProof.titleChecked,true);
+ Object.assign(raw[parentId].splitPlan.parts[1],{verifiedAt:123,verifiedBytes:64044,titleChecked:true,textCharacters:12,lastTextEndSeconds:2});await atomicJSON(path.join(f.dir,'uploads.json'),raw);q=f.make();
+ assert.equal((await q.status()).jobs.find(j=>j.id===parentId).canRetry,true);const oldCloud=raw[parentId].splitParts[1].transId;await q.retry(parentId);
+ raw=await f.raw();assert.deepEqual(raw[parentId].splitPlan.parts.map(p=>p.id),plan.parts.map(p=>p.id));assert.equal(raw[parentId].splitPlan.parts[0].verifiedAt,goodProof.verifiedAt);assert.equal(raw[parentId].splitPlan.parts[0].titleChecked,goodProof.titleChecked);assert.equal(raw[parentId].splitPlan.parts[1].verifiedAt,undefined);assert.equal(raw[parentId].splitPlan.parts[1].titleChecked,undefined);assert.ok(raw[parentId].previousTransIds.includes(oldCloud));assert.equal(generated(f).length,2,'queueing a retry must not dispatch a cloud create');
+ const children=JSON.parse(await readFile(path.join(f.partsDir,'uploads.json'),'utf8'));assert.notEqual(children[failedId].taskId,'local-'+failedId);assert.deepEqual(children[failedId].previousTransIds,[oldCloud]);
+ const complete=await f.until(q,job=>job?.status==='completed');assert.equal(generated(f).length,3);assert.equal(f.uploads.length,3);assert.equal(generated(f).filter(b=>b.taskId==='local-'+successId).length,1);assert.equal(complete.splitParts[0].transId,ticket(successId).transId);assert.notEqual(complete.splitParts[1].transId,oldCloud);assert.ok(complete.splitParts[1].previousTransIds.includes(oldCloud));assert.equal((await f.internalWavs()).length,0);await assertParentPreserved(f);
+});
+
+test('split retry renews an expired unfinished child without re-uploading successful children',async t=>{
+ const f=await fixture(t);f.ready=true;let failedId;const ordinary=f.makeClient;
+ const q=f.make({makeClient:()=>({multipartUpload:async(key,file,options)=>{
+  if(path.basename(key,'.wav')===failedId)throw Object.assign(Error('synthetic expired write ticket'),{code:'SecurityTokenExpired'});
+  return ordinary().multipartUpload(key,file,options);
+ }})});
+ await f.step(q);const plan=(await f.raw())[parentId].splitPlan;failedId=plan.parts[1].id;
+ await f.until(q,job=>job?.status==='attention');assert.equal((await q.status()).jobs.find(j=>j.id===parentId).canRetry,true);const firstCloud=ticket(plan.parts[0].id).transId;
+ await q.retry(parentId);const complete=await f.until(q,job=>job?.status==='completed');assert.equal(generated(f).length,3);assert.equal(f.uploads.length,2);assert.equal(complete.splitParts[0].transId,firstCloud);assert.equal(complete.splitParts[1].previousTransIds.length,1);await assertParentPreserved(f);
+});
+
+test('an uncertain child create blocks the parent retry instead of scheduling an ineffective replacement',async t=>{
+ const f=await fixture(t);f.ready=true;let uncertainId;const q=f.make({request:async body=>{
+  if(body.action==='generatePutLink'&&body.taskId==='local-'+uncertainId){f.requests.push(structuredClone(body));throw Error('synthetic lost create response');}
+  return f.request(body);
+ }});await f.step(q);uncertainId=(await f.raw())[parentId].splitPlan.parts[1].id;
+ await f.until(q,job=>job?.status==='attention');const shown=(await q.status()).jobs.find(j=>j.id===parentId);assert.equal(shown.canRetry,false);assert.match(shown.retryBlockedReason,/未确认/);await assert.rejects(q.retry(parentId),/未确认/);assert.equal(generated(f).length,2);await assertParentPreserved(f);
+});
+
+test('a successful but unusable cloud transcript offers no retry that would immediately fail again',async t=>{
+ const f=await fixture(t);f.ready=true;f.alterCloud=cloud=>({...cloud,result:{pg:[]}});const q=f.make();await f.until(q,job=>job?.status==='attention');
+ const shown=(await q.status()).jobs.find(j=>j.id===parentId);assert.equal(shown.failureCode,'SPLIT_TRANSCRIPT_EMPTY');assert.equal(shown.canRetry,false);assert.match(shown.retryBlockedReason,/核对/);const before=generated(f).length;await assert.rejects(q.retry(parentId),/核对/);assert.equal(generated(f).length,before);await assertParentPreserved(f);
+});
+
 test('split titles retain the recording date in the app-recognized format rather than the upload date',async t=>{
  const f=await fixture(t);f.ready=true;f.clock+=86400000;
  const queue=f.make();const parent=await f.until(queue,job=>job?.status==='completed');

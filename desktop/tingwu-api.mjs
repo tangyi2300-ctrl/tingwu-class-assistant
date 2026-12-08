@@ -96,10 +96,10 @@ export function normalizeRecord(r){
  if(!/^[\w-]{1,80}$/.test(r.transId||''))throw Error('听悟返回的录音编号无效');
  return {transId:r.transId,url:`https://tingwu.aliyun.com/doc/transcripts/${r.transId}`,title:r.tag?.showName||'',fileType:r.tag?.fileType,status:r.status,recordedAt:r.showTime,duration:r.duration,wordCount:r.wordCount,keywords:Array.isArray(r.yakeKeyWord)?r.yakeKeyWord:[]};
 }
-export async function listSavedRecordings(request=requestTingwu){
+async function listRecordings(request,statuses){
  const rows=[],seen=new Set();
  for(let pageNo=1;pageNo<=100;pageNo++){
-  const r=await request({action:'getTransList',version:'1.0',filter:{status:[0],fileTypes:[],beginTime:'',endTime:'',showName:'',read:'',lang:'',client:''},preview:1,pageNo,pageSize:100});
+  const r=await request({action:'getTransList',version:'1.0',filter:{status:statuses,fileTypes:[],beginTime:'',endTime:'',showName:'',read:'',lang:'',client:''},preview:1,pageNo,pageSize:100});
   if(!Array.isArray(r.data)||!Number.isFinite(r.total))throw Error('听悟记录列表格式已变化');
   for(const raw of r.data){const record=normalizeRecord(raw);if(!seen.has(record.transId)){rows.push(record);seen.add(record.transId);}}
   if(rows.length>=r.total)return rows;
@@ -107,6 +107,10 @@ export async function listSavedRecordings(request=requestTingwu){
  }
  throw Error('历史记录超过本次扫描上限，尚未完成清点');
 }
+export const listSavedRecordings=(request=requestTingwu)=>listRecordings(request,[0]);
+// Failed and processing tasks remain visible in the app. Recycle-bin entries
+// use separate statuses and are deliberately not part of this list.
+export const listLibraryRecordings=(request=requestTingwu)=>listRecordings(request,[0,1,2]);
 function recordId(job){const url=savedURL(job.url);if(!url)throw Error('缺少已保存录音的有效链接');return url.split('/').filter(Boolean).at(-1);}
 export function metadataFromLab(job,title,data){
  const cards=Object.values(data?.labCardsMap||{}).flat();
